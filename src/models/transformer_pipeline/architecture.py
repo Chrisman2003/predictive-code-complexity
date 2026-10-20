@@ -3,10 +3,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoModel, AutoConfig, PretrainedConfig
 from typing import List, Dict, Any, Optional
+from .config import ModelConfig, TrainingConfig
 
 """GENERAL INFORMATION
 - Encoder-Only Backbones: All Pooling Strategies view entire sequence (due to bidirectional nature)
-- Decoder-Only Backbones: Only "Last" Pooling views entire sequence (due to autoregressive nature)
+- Decoder-Only Backbones: Only "EOS" (End Of Sequence) Pooling views entire sequence (due to autoregressive nature)
 ---> Must incorporate last token as well for some view of the entire sequence
 - MULTIPLE LOSS FUNCTIONS: Coral-Ordinal Loss, Cross-Entropy Loss, MSE Loss (Standard Regression)
 """
@@ -74,56 +75,45 @@ class TransformerArchitecture(nn.Module):
     """
     def __init__(
         self, 
-        model_name: str = "microsoft/codebert-base", 
-        pretrained: bool = True, # Start Training on a fresh backbone or on a checkpoint run of the backbone
-        num_classes: int = 7,
-        pooling: Optional[str] = None,
-        mlp_head_width: int = 256, # Width of the hidden layer in the head
-        # mlp_head_depth: int = 2, # Depth of the hidden layers in the head
+        model_cfg : ModelConfig,
+        train_cfg: TrainingConfig,
+        pretrained: bool = True,
         config: Optional[PretrainedConfig] = None,
-        activation_fn: str = "gelu", # Hyperparameter 
-        dropout_prob: float = 0.1, # Hyperparameter
-        weight_decay: float = 0.01, # Hyperparameter
-        base_lr: float = 1e-5, # Hyperparameter
-        head_lr: float = 1e-3, # Hyperparameter
-        layer_decay_factor: float = 0.9, # Hyperparameter
-        strategy: str = "fullfreeze", # Hyperparameter
-        unfreeze_layers_from: int = 8, # Hyperparameter
     ):
         super().__init__()
-        self.model_name = model_name
-        self.num_classes = num_classes
-        self.dropout_prob = dropout_prob
-        self.mlp_head_width = mlp_head_width # Width of the intermediate layer in the head
-        self.activation_fn = activation_fn
-        self.pooling = pooling if pooling in POOLING_CHOICES else None
-        self.config = AutoConfig.from_pretrained(model_name)
-        self.weight_decay = weight_decay
-        self.base_lr = base_lr
-        self.head_lr = head_lr
-        self.layer_decay_factor = layer_decay_factor
-        self.strategy = strategy
-        self.unfreeze_layers_from = unfreeze_layers_from
+        # 1. Immutable Model Properties
+        self.model_name = model_cfg.model_name
+        self.num_classes = model_cfg.num_classes
+        self.config = AutoConfig.from_pretrained(self.model_name)
+        # 2. Tunable Hyperparameters
+        self.dropout_prob = train_cfg.dropout_prob
+        self.mlp_head_width = train_cfg.mlp_head_width 
+        self.activation_fn = train_cfg.activation_fn
+        self.pooling = train_cfg.pooling if train_cfg.pooling in POOLING_CHOICES else None
+        self.weight_decay = train_cfg.weight_decay
+        self.backbone_lr = train_cfg.backbone_lr
+        self.head_lr = train_cfg.head_lr
+        self.llrd_factor = train_cfg.llrd_factor
+        self.strategy = train_cfg.strategy
+        self.unfreeze_layers_from = train_cfg.unfreeze_layers_from
+
         
         if pretrained and config is None:
-            self.backbone = AutoModel.from_pretrained(model_name, config=self.config)
+            self.backbone = AutoModel.from_pretrained(self.model_name, config=self.config)
         else:  # random init: used when restoring a checkpoint and in offline tests
             self.backbone = AutoModel.from_config(self.config)
  
         d_model = self.config.hidden_size
 
         activations = {"relu": nn.ReLU(), "gelu": nn.GELU(), "silu": nn.SiLU()}
-        key = activation_fn.lower()
-        if key not in activations:
-            raise ValueError(f"Unkown activation function {activation_fn}")
-        mapped_activation_fn = activations[key]
+        mapped_activation_fn = activations[self.activation_fn]
         
         self.head = nn.Sequential(
-            nn.Linear(d_model, mlp_head_width),
-            nn.LayerNorm(mlp_head_width),
+            nn.Linear(d_model, self.mlp_head_width),
+            nn.LayerNorm(self.mlp_head_width),
             mapped_activation_fn, # Lower Case version of parsed Activation Function name
-            nn.Dropout(dropout_prob),
-            CoralHead(mlp_head_width, num_classes) # Corrected to use CoralHead for ordinal regression
+            nn.Dropout(self.dropout_prob),
+            CoralHead(self.mlp_head_width, self.num_classes) # Corrected to use CoralHead for ordinal regression
         )
 
 
@@ -244,10 +234,10 @@ class TransformerArchitecture(nn.Module):
         Distributes all model parameters into specific groups to apply a decaying learning rate multiplier across the depth of the network. 
         Disables weight decay for specific parameters: 1-D tensors (biases and LayerNorm weights).
         Every model parameter lands in exactly one group:
-          embeddings            -> base_lr * layer_decay_factor ^ n_blocks             (lowest rate)
-          transformer block_{i} -> base_lr * layer_decay_factor ^ (n_blocks - 1 - i)   (end block = base_lr)
-          backbone_end          -> base_lr  (final norm, pooler, ...)
-          head                  -> head_lr  (defaults to base_lr)
+          embeddings            -> backbone_lr * llrd_factor ^ n_blocks             (lowest rate)
+          transformer block_{i} -> backbone_lr * llrd_factor ^ (n_blocks - 1 - i)   (end block = backbone_lr)
+          backbone_end          -> backbone_lr  (final norm, pooler, ...)
+          head                  -> head_lr  (defaults to backbone_lr)
         
         Returns:
             List[Dict[str, Any]]: A list of dictionaries compatible with PyTorch optimizers 
@@ -282,10 +272,10 @@ class TransformerArchitecture(nn.Module):
             # 3. Token Type Embeddings (mapping sentence/segment IDs to vectors)
             # 4. Embedding LayerNorms (the learnable Gamma/Beta weights applied right before Block 0)
 
-        add("embeddings", embed, self.base_lr * (self.layer_decay_factor ** (length))) # Add embedding parameters with the lowest learning rate
+        add("embeddings", embed, self.backbone_lr * (self.llrd_factor ** (length))) # Add embedding parameters with the lowest learning rate
         for idx in reversed(range(length)): # Add transformer blocks in reverse order (top layers first) with decayed learning rates
-            add(f"block_{idx}", blocks[idx].parameters(), self.base_lr * (self.layer_decay_factor ** (length - 1 - idx)))
-        add("backbone_end", other, self.base_lr) # Add the end-layer backbone parameters with base learning rate --> includes pooling
+            add(f"block_{idx}", blocks[idx].parameters(), self.backbone_lr * (self.llrd_factor ** (length - 1 - idx)))
+        add("backbone_end", other, self.backbone_lr) # Add the end-layer backbone parameters with base learning rate --> includes pooling
         add("head", self.head.parameters(), self.head_lr) # Add the prediction head parameters with the specified head learning rate
 
         self._assert_param_coverage(groups)

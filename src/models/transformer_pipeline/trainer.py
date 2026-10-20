@@ -13,6 +13,8 @@ from torch.utils.data import DataLoader
 from typing import Dict, Any, Tuple, Optional
 from tqdm.auto import tqdm
 from src.models.transformer_pipeline.architecture import CoralOrdinalLoss
+from .config import ModelConfig, TrainingConfig
+
 
 class EarlyStopping:
     """Monitors validation loss to halt training when the model stops improving.
@@ -404,21 +406,10 @@ class TransformerTrainer:
 
     @staticmethod
     def run_training(
-        model_name: str,
-        num_classes: int,
-        pooling: Optional[str],
+        model_cfg: ModelConfig,
+        train_cfg: TrainingConfig,
         train_ds,
         val_ds,
-        dropout: float,
-        mlp_head_width: int,
-        batch_size: int,
-        epochs: int,
-        patience: int,
-        freeze_epochs: int,
-        warmup_ratio: float,
-        seed: int,
-        checkpoint_dir: str,
-        resume_path: Optional[str] = None,
         pretrained: bool = True,
         model_config: Optional[PretrainedConfig] = None,
     ) -> Tuple[TransformerArchitecture, Dict[str, Any]]:
@@ -435,33 +426,24 @@ class TransformerTrainer:
                 - The fully trained model architecture with the best-performing weights loaded.
                 - A dictionary of validation metrics from the best epoch.
         """
-        TransformerTrainer.set_seed(seed)
+        TransformerTrainer.set_seed(model_cfg.seed)
 
         collate = OrdinalDataCollator(tokenizer=train_ds.tokenizer) # Reproducibility
         generator = torch.Generator() # Random Number Generator
-        generator.manual_seed(seed) # Generator Parametrized with seed
+        generator.manual_seed(model_cfg.seed) # Generator Parametrized with seed
         pin = torch.cuda.is_available() # Automatic Device Detection for NVIDIA-CUDA Cluster
         
         train_loader = DataLoader( # Shuffling only for training
-            train_ds, batch_size=batch_size, shuffle=True,
+            train_ds, batch_size=train_cfg.batch_size, shuffle=True,
             collate_fn=collate, generator=generator, pin_memory=pin,
         )
         val_loader = DataLoader(
-            val_ds, batch_size=batch_size, shuffle=False,
+            val_ds, batch_size=train_cfg.batch_size, shuffle=False,
             collate_fn=collate, pin_memory=pin,
         )
 
-        model = TransformerArchitecture(
-            model_name=model_name,
-            num_classes=num_classes,
-            dropout_prob=dropout,
-            mlp_head_width=mlp_head_width,
-            pooling=pooling,
-            pretrained=pretrained,
-            config=model_config,
-        )
+        model = TransformerArchitecture(model_cfg, train_cfg, pretrained, model_config)
         param_groups = model.build_llrd_param_groups()
-        
         optimizer = torch.optim.AdamW(param_groups)
 
         trainer = TransformerTrainer(
@@ -469,11 +451,12 @@ class TransformerTrainer:
             train_loader=train_loader,
             val_loader=val_loader,
             optimizer=optimizer,
-            checkpoint_dir=checkpoint_dir,
-            epochs=epochs,
-            patience=patience,
-            warmup_ratio=warmup_ratio,
-            freeze_epochs=freeze_epochs,
+            checkpoint_dir=model_cfg.run_dir,
+            epochs=train_cfg.epochs,
+            patience=train_cfg.patience,
+            warmup_ratio=train_cfg.warmup_ratio,
+            freeze_epochs=train_cfg.freeze_epochs,
         )
-        metrics = trainer.train(resume_path=resume_path)
+
+        metrics = trainer.train(resume_path=model_cfg.resume_path)
         return model, metrics

@@ -12,6 +12,7 @@ from src.dataloader.build_dataset import run_mining_pipeline
 # Import pipeline runners
 from src.models.ranking_pipeline.pipeline import run_ranking_pipeline
 from src.models.transformer_pipeline.pipeline import TransformerPredictionPipeline
+from src.models.transformer_pipeline.config import ModelConfig, TrainingConfig
 from src.dataloader.extractor import run_extraction_pipeline
 
 
@@ -95,7 +96,6 @@ def setup_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable few-shot examples in the prompt"
     )
-    
     # ==========================================
     # 2. PREDICTION PIPELINE SUBCOMMAND
     # ==========================================
@@ -103,138 +103,56 @@ def setup_parser() -> argparse.ArgumentParser:
         "predict", 
         help="Train or predict absolute story point complexity from User Stories"
     )
-    predict_parser.add_argument( # Training System
-        "--train",
-        action="store_true",
-        help="Trigger the training pipeline"
-    )
-    predict_parser.add_argument( # Inference System
-        "--story",
-        type=str,
-        help="Single User Story text string to run inference on"
-    )
-    predict_parser.add_argument(
-        "--train-data",
-        type=str,
-        help="Path to training dataset (.json, .jsonl or .csv)"
-    )
-    predict_parser.add_argument(
-        "--val-data",
-        type=str,
-        help="Path to validation dataset (.json, .jsonl or .csv)"
-    )
-    predict_parser.add_argument(
-        "--test-data",
-        type=str,
-        help="Optional held-out test set; evaluated ONCE after training with the best checkpoint"
-    )
-    predict_parser.add_argument(
-        "--tune",
-        action="store_true",
-        help="Run hyperparameter tuning (Random Search -> Grid Search) before training"
-    )
+    
+    # ---------------------------------------------------------
+    # Core Pipeline Flags
+    # ---------------------------------------------------------
+    predict_parser.add_argument("--train", action="store_true", help="Trigger the training pipeline")
+    predict_parser.add_argument("--train-data", type=str, help="Path to training dataset (.json, .jsonl or .csv)")
+    predict_parser.add_argument("--val-data", type=str, help="Path to validation dataset (.json, .jsonl or .csv)")
+    predict_parser.add_argument("--test-data", type=str, help="Optional held-out test set; evaluated ONCE after training")
+    predict_parser.add_argument("--tune", action="store_true", help="Run hyperparameter tuning before training")
     predict_parser.add_argument("--tune-trials", type=int, default=6, help="Random-search trials when --tune is set")
     predict_parser.add_argument("--tune-seeds", type=int, default=2, help="Seeds averaged per tuning config")
-    predict_parser.add_argument(
-        "--model",
-        type=str,
-        default="microsoft/codebert-base",
-        help="Pre-trained Transformer backbone model"
-    )
-    predict_parser.add_argument(
-        "--weights",
-        type=str,
-        default="binaries/story_point_model.pt",
-        help="Path to pre-trained model weights (.pt file)"
-    )
-    # Model / data options
-    predict_parser.add_argument(
-        "--pooling", type=str, choices=["cls", "mean", "last"], default=None,
-        help="Pooling over backbone outputs (default: mean for encoders, last token for decoders)"
-    )
-    predict_parser.add_argument("--max-length", type=int, default=256, help="Max tokens per story")
-    predict_parser.add_argument(
-        "--head-type", type=str, choices=["ordinal", "regression"], default="ordinal",
-        help="Output head: CORAL ordinal classification (default) or scalar regression"
-    )
-    predict_parser.add_argument(
-        "--target-transform", type=str, choices=["none", "log1p"], default="none",
-        help="Regression head only: predict raw points or log(1 + points)"
-    )
-    predict_parser.add_argument(
-        "--regression-loss", type=str, choices=["l1", "huber", "mse"],
-        help="Regression head only: loss function (default l1, which optimizes MAE directly)"
-    )
-    predict_parser.add_argument("--huber-delta", type=float, help="Regression head only: delta of the huber loss")
-    # Training hyperparameters (unset = use training.TRAINING_DEFAULTS)
-    predict_parser.add_argument("--lr", type=float, help="Backbone top-block learning rate")
-    predict_parser.add_argument("--head-lr", type=float, help="Learning rate of the ordinal head")
-    predict_parser.add_argument("--llrd-decay", type=float, help="Per-layer LR decay factor")
-    predict_parser.add_argument("--weight-decay", type=float)
-    predict_parser.add_argument("--dropout", type=float, help="Head dropout")
-    predict_parser.add_argument("--hidden-dim", type=int, help="Head hidden size (0 = linear CORAL head)")
-    predict_parser.add_argument("--batch-size", type=int)
-    predict_parser.add_argument("--epochs", type=int)
+    predict_parser.add_argument("--weights", type=str, default="binaries/story_point_model.pt", help="Path to save/load model weights")
+    predict_parser.add_argument("--story", type=str, help="Single User Story text string to run inference on")
+
+    # ---------------------------------------------------------
+    # MODEL CONFIGURATION (Maps directly to ModelConfig)
+    # ---------------------------------------------------------
+    predict_parser.add_argument("--model", type=str, default="microsoft/codebert-base", help="Pre-trained Transformer backbone")
+    predict_parser.add_argument("--num-classes", type=int, help="Number of ordinal classes (story points)")
+    predict_parser.add_argument("--max-length", type=int, help="Max tokens per story")
+
+    # Execution Context
+    predict_parser.add_argument("--seed", type=int, help="Random seed for reproducibility")
+    predict_parser.add_argument("--run-dir", type=str, help="Directory for checkpoints and artifacts")
+    predict_parser.add_argument("--resume-path", type=str, help="Path to a checkpoint_latest.pt to resume training from")
+
+    # ---------------------------------------------------------
+    # TRAINING CONFIGURATION (Maps directly to TrainingConfig)
+    # ---------------------------------------------------------
+    # Structural Hyperparameters
+    predict_parser.add_argument("--pooling", type=str, choices=["cls", "eos", "mean", "max"], help="Pooling over backbone outputs")
+    predict_parser.add_argument("--mlp-head-width", type=int, help="Width of the hidden layer in the head")
+    predict_parser.add_argument("--activation-fn", type=str, choices=["gelu", "relu", "silu"], help="Activation function in the head")
+    predict_parser.add_argument("--dropout-prob", type=float, help="Head dropout probability")
+    
+    # Optimization Hyperparameters
+    predict_parser.add_argument("--batch-size", type=int, help="Training batch size")
+    predict_parser.add_argument("--epochs", type=int, help="Total number of training epochs")
     predict_parser.add_argument("--patience", type=int, help="Early-stopping patience (epochs)")
     predict_parser.add_argument("--freeze-epochs", type=int, help="Epochs with a frozen backbone")
     predict_parser.add_argument("--warmup-ratio", type=float, help="Warmup fraction of each phase's steps")
-    predict_parser.add_argument("--seed", type=int)
-    # Checkpointing
-    predict_parser.add_argument(
-        "--run-dir", type=str,
-        help="Directory for checkpoints and run_config.json (default: binaries/runs/<model>_<timestamp>_s<seed>)"
-    )
-    predict_parser.add_argument(
-        "--resume", type=str,
-        help="Path to a checkpoint_latest.pt to resume training from (not combinable with --tune)"
-    )
+    predict_parser.add_argument("--backbone-lr", type=float, help="Backbone learning rate")
+    predict_parser.add_argument("--head-lr", type=float, help="Learning rate of the ordinal head")
+    predict_parser.add_argument("--llrd-factor", type=float, help="Per-layer LR decay factor")
+    predict_parser.add_argument("--weight-decay", type=float, help="Weight decay for optimizer")
     
-
-
-    """
-    predict_parser = subparsers.add_parser(
-        "predict", 
-        help="Train or predict absolute story point complexity from User Stories"
-    )
-    predict_parser.add_argument( # Training System
-        "--train",
-        action="store_true",
-        help="Trigger the training pipeline"
-    )
-    predict_parser.add_argument( # Inference System
-        "--story",
-        type=str,
-        help="Single User Story text string to run inference on"
-    )
-    predict_parser.add_argument(
-        "--train-data",
-        type=str,
-        help="Path to training dataset (.json or .csv)"
-    )
-    predict_parser.add_argument(
-        "--val-data",
-        type=str,
-        help="Path to validation dataset (.json or .csv)"
-    )
-    predict_parser.add_argument(
-        "--tune",
-        action="store_true",
-        help="Run hyperparameter tuning (Random Search -> Grid Search) before training"
-    )
-    predict_parser.add_argument(
-        "--model",
-        type=str,
-        default="gpt2",
-        help="Pre-trained Transformer backbone model (e.g., gpt2, microsoft/deberta-v3-base)"
-    )
-    predict_parser.add_argument(
-        "--weights",
-        type=str,
-        default="binaries/story_point_model.pt",
-        help="Path to pre-trained model weights (.pt file)"
-    ) 
-    """
-
+    # Freezing Strategy
+    predict_parser.add_argument("--strategy", type=str, choices=["fullfreeze", "partialfreeze", "unfreeze"], help="Freezing strategy")
+    predict_parser.add_argument("--unfreeze-layers-from", type=int, help="Layer index to unfreeze from (for partialfreeze)")
+    
     # ==========================================
     # 3. GENERATIVE PIPELINE SUBCOMMAND (Placeholder)
     # ==========================================
@@ -326,8 +244,10 @@ def main():
             if not args.train_data or not args.val_data:
                 print("[!] Error: --train-data and --val-data paths are required for training.")
                 sys.exit(1)
-            if args.resume and args.tune:
-                print("[!] Error: --resume cannot be combined with --tune.")
+                
+            # FIXED: Change args.resume to args.resume_path
+            if args.resume_path and args.tune:
+                print("[!] Error: --resume-path cannot be combined with --tune.")
                 sys.exit(1)
  
             print(f"[*] Loading training data from: {args.train_data}")
@@ -336,47 +256,67 @@ def main():
             print(f"[*] Loading validation data from: {args.val_data}")
             val_stories, val_points = load_dataset_file(args.val_data)
  
-            if args.head_type == "ordinal" and (
-                args.target_transform != "none" or args.regression_loss or args.huber_delta is not None
-            ):
-                print("[!] --target-transform / --regression-loss / --huber-delta only apply to "
-                      "--head-type regression and are ignored.")
+            #if args.head_type == "ordinal" and (
+            #    args.target_transform != "none" or args.regression_loss or args.huber_delta is not None
+            #):
+            #    print("[!] --target-transform / --regression-loss / --huber-delta only apply to "
+            #          "--head-type regression and are ignored.")
  
-            print(f"[*] Initializing Prediction Pipeline Backbone: {args.model} | Head: {args.head_type}")
+            print(f"[*] Initializing Prediction Pipeline Backbone: {args.model}") # | Head: {args.head_type}")
             pipeline = TransformerPredictionPipeline(
-                model_name=args.model, pooling=args.pooling, max_length=args.max_length,
-                #head_type=args.head_type, target_transform=args.target_transform,
+                model_name=args.model, max_length=args.max_length,
             )
  
             print("================================================================================")
             print("STARTING STORY POINT PREDICTION PIPELINE TRAINING")
             print(f"Backbone: {args.model} | Hyperparameter Tuning: {args.tune}")
             print("================================================================================")
- 
-            # Only flags the user actually set; everything else falls back to TRAINING_DEFAULTS.
-            fit_kwargs = {k: v for k, v in {
-                "lr": args.lr, "head_lr": args.head_lr, "llrd_decay": args.llrd_decay,
-                "weight_decay": args.weight_decay, "dropout": args.dropout, "hidden_dim": args.hidden_dim,
-                "batch_size": args.batch_size, "epochs": args.epochs, "patience": args.patience,
-                "freeze_epochs": args.freeze_epochs, "warmup_ratio": args.warmup_ratio,
-                "seed": args.seed, "run_dir": args.run_dir,
-                "regression_loss": args.regression_loss, "huber_delta": args.huber_delta,
+
+            # Create configs, using argparse values only if explicitly provided
+            model_kwargs = {k: v for k, v in {
+                "model_name": args.model, 
+                "max_length": args.max_length,
+                "num_classes": args.num_classes,
+                "seed": args.seed,
+                "run_dir": args.run_dir, 
+                "resume_path": args.resume_path,
             }.items() if v is not None}
- 
+            model_cfg = ModelConfig(**model_kwargs)
+
+            train_kwargs = {k: v for k, v in {
+                "pooling": args.pooling,
+                "mlp_head_width": args.mlp_head_width,
+                "activation_fn": args.activation_fn,
+                "dropout_prob": args.dropout_prob,
+                "batch_size": args.batch_size, 
+                "epochs": args.epochs, 
+                "patience": args.patience, 
+                "freeze_epochs": args.freeze_epochs, 
+                "warmup_ratio": args.warmup_ratio,
+                "backbone_lr": args.backbone_lr, 
+                "head_lr": args.head_lr, 
+                "llrd_factor": args.llrd_factor,
+                "weight_decay": args.weight_decay, 
+                "strategy": args.strategy,
+                "unfreeze_layers_from": args.unfreeze_layers_from,
+            }.items() if v is not None}
+            train_cfg = TrainingConfig(**train_kwargs)
+
             metrics = pipeline.tune_and_fit(
                 train_stories=train_stories,
                 train_points=train_points,
                 val_stories=val_stories,
                 val_points=val_points,
+                model_cfg=model_cfg,
+                train_cfg=train_cfg,
                 run_tuning=args.tune,
-                resume_path=args.resume,
                 tune_trials=args.tune_trials,
                 tune_seeds=args.tune_seeds,
-                **fit_kwargs,
             )
+
             # AUTOMATIC WEIGHT SAVING ON TRAINING COMPLETION (the trainer has already restored the best epoch)
             pipeline.save_weights(weights_path)
- 
+
             print("================================================================================")
             print(f"TRAINING COMPLETE | Best epoch: {metrics.get('best_epoch')} | "
                   f"Val Loss: {metrics.get('best_val_loss', 0.0):.4f} | "

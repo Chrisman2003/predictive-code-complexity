@@ -73,8 +73,6 @@ class StoryPointDataset(Dataset):
 
 
 class OrdinalDataCollator:
-
-
     def __init__(self, tokenizer):
         self.padding_collator = DataCollatorWithPadding(tokenizer=tokenizer)
 

@@ -1,12 +1,11 @@
 import torch
 import os
-import random
 import json
-import numpy as np
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from torch.utils.data import DataLoader
+from dataclasses import asdict
 from transformers import PretrainedConfig, AutoTokenizer
 from src.models.transformer_pipeline.dataset import OrdinalDataCollator
 from src.models.transformer_pipeline.architecture import TransformerArchitecture
@@ -14,22 +13,9 @@ from src.models.transformer_pipeline.trainer import TransformerTrainer
 from src.models.transformer_pipeline.dataset import StoryPointDataset #, make_collate_fn
 from src.models.transformer_pipeline.hyperparameter_tuner import HyperparameterTuner
 from src.validation.metrics import compute_metrics
+from .config import TrainingConfig, ModelConfig
 
-TRAINING_DEFAULTS: Dict[str, Any] = {
-    "base_lr": 3e-5,            # backbone top-block LR
-    "head_lr": 1e-3,       # randomly initialised head
-    "llrd_decay": 0.9,
-    "weight_decay": 0.01,
-    "dropout": 0.2,
-    "mlp_head_width": 256,     # 0 = linear CORAL head
-    "batch_size": 16,
-    "epochs": 20,
-    "patience": 8,
-    "freeze_epochs": 1,
-    "warmup_ratio": 0.1,
-    "seed": 42,
-    # Further Parameters
-}
+
 
 CHECKPOINT_VERSION = 2  # 1 = old Linear(K-1) head; 2 = CORAL head + config-carrying checkpoint
 DEFAULT_SCALE = [1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 21.0]
@@ -39,18 +25,15 @@ class TransformerPredictionPipeline:
         self,
         model_name: str = "microsoft/codebert-base",
         scale: Optional[List[float]] = None,
-        pooling: str = "cls",   # None = "last" for decoders, "mean" for encoders
         max_length: int = 256,
     ):
         self.model_name = model_name
         self.scale = sorted(scale if scale is not None else DEFAULT_SCALE)
-        self.pooling = pooling
         self.max_length = max_length
         self.tokenizer = self._build_tokenizer(model_name)
         self.model = None
 
     # ------------------------------------------------------------ configuration
-
     @staticmethod
     def _build_tokenizer(model_name: str):
         """Initializes and configures a Hugging Face tokenizer for the model.
@@ -131,26 +114,12 @@ class TransformerPredictionPipeline:
     # ------------------------------------------------------------ pipeline runner
     def fit(
         self,
-        # Data
         train_stories: List[str],
         train_points: List[float],
         val_stories: List[str],
         val_points: List[float],
-        # Hyperparameters (defaults live in training.TRAINING_DEFAULTS)
-        base_lr: float = TRAINING_DEFAULTS["base_lr"],
-        head_lr: float = TRAINING_DEFAULTS["head_lr"],
-        llrd_decay: float = TRAINING_DEFAULTS["llrd_decay"],
-        weight_decay: float = TRAINING_DEFAULTS["weight_decay"],
-        dropout: float = TRAINING_DEFAULTS["dropout"],
-        mlp_head_width: int = TRAINING_DEFAULTS["mlp_head_width"],
-        batch_size: int = TRAINING_DEFAULTS["batch_size"],
-        epochs: int = TRAINING_DEFAULTS["epochs"],
-        patience: int = TRAINING_DEFAULTS["patience"],
-        freeze_epochs: int = TRAINING_DEFAULTS["freeze_epochs"],
-        warmup_ratio: float = TRAINING_DEFAULTS["warmup_ratio"],
-        seed: int = TRAINING_DEFAULTS["seed"],
-        run_dir: Optional[str] = None,
-        resume_path: Optional[str] = None,
+        model_cfg: ModelConfig,
+        train_cfg: TrainingConfig,
     ) -> Dict[str, Any]:
         """Executes the direct training process with explicit manual hyperparameters.
 
@@ -167,72 +136,60 @@ class TransformerPredictionPipeline:
         """
         train_ds = self._make_dataset(train_stories, train_points)
         val_ds = self._make_dataset(val_stories, val_points)
-        run_dir = run_dir or self._default_run_dir(seed)
+        model_cfg.run_dir = model_cfg.run_dir or self._default_run_dir(model_cfg.seed)
 
-        hyperparams = dict(
-            base_lr=base_lr, head_lr=head_lr, llrd_decay=llrd_decay, weight_decay=weight_decay, dropout=dropout,
-            mlp_head_width=mlp_head_width, batch_size=batch_size, epochs=epochs, patience=patience,
-            freeze_epochs=freeze_epochs, warmup_ratio=warmup_ratio, seed=seed,
-        )
         self.model, metrics = TransformerTrainer.run_training(
-            model_name=self.model_name,
-            num_classes=len(self.scale),
-            pooling=self.pooling,
+            model_cfg=model_cfg,
+            train_cfg=train_cfg,
             train_ds=train_ds,
             val_ds=val_ds,
-            checkpoint_dir=run_dir,
-            resume_path=resume_path,
-            **hyperparams,
         )
         self.model.eval()
-        metrics["run_dir"] = run_dir
-        self._write_run_config(run_dir, hyperparams, metrics)
-        return metrics
+        metrics["run_dir"] = model_cfg.run_dir
 
+        self._write_run_config( # Serialize Dataclasses
+            model_cfg.run_dir, 
+            {**asdict(model_cfg), **asdict(train_cfg)}, 
+            metrics
+        )
+        return metrics
+    
     def tune_and_fit(
         self,
         train_stories: List[str],
         train_points: List[float],
         val_stories: List[str],
         val_points: List[float],
+        model_cfg: ModelConfig,
+        train_cfg: TrainingConfig,
         run_tuning: bool = False,
-        resume_path: Optional[str] = None,
         tune_trials: int = 6,
         tune_seeds: int = 2,
-        **fit_kwargs: Any,   # any fit() hyperparameter; searched keys are overridden by the tuner
     ) -> Dict[str, Any]:
-        """Orchestrates optional hyperparameter tuning followed by complete model training.
-
-        Conditionally triggers a random-search hyperparameter optimization phase using the `HyperparameterTuner`. If enabled, it evaluates multiple parameter configurations
-        across multiple random seeds, extracts the optimal configuration, overrides the baseline `fit_kwargs`, and executes the final training pass. If tuning is disabled, 
-        it bypasses the search and directly executes standard training.
-
-        Args:
-            Configuration
-            Hyperparameters
-
-        Returns:
-            Dict[str, Any]: A dictionary containing the validation metrics from the final trained model, alongside the execution telemetry (e.g., artifact directory).
-        """
+        
         if not run_tuning:
-            return self.fit(train_stories, train_points, val_stories, val_points,
-                            resume_path=resume_path, **fit_kwargs)
-        if resume_path:
-            raise ValueError("--resume cannot be combined with --tune (tuning trials are independent runs).")
+            return self.fit(train_stories, train_points, val_stories, val_points, model_cfg, train_cfg)
+
+        if train_cfg.resume_path:
+            raise ValueError("--resume cannot be combined with --tune.")
 
         train_ds = self._make_dataset(train_stories, train_points)
         val_ds = self._make_dataset(val_stories, val_points)
 
         tuner = HyperparameterTuner(
-            train_ds, val_ds, model_name=self.model_name, pooling=self.pooling, base_config=fit_kwargs,
+            train_ds, val_ds, model_name=model_cfg.model_name, base_train_cfg=train_cfg
         )
-        tune_res = tuner.execute_tuning(num_random_trials=tune_trials, n_seeds=tune_seeds)
+        tune_res = tuner.execute_tuning(num_random_trials=tune_trials, current_seed=tune_seeds)
+        
+        # Update the TrainingConfig DATACLASS dynamically with the tuner's winning hyperparameters
         best = tune_res["best_config"]
+        for key, value in best.items():
+            if hasattr(train_cfg, key):
+                setattr(train_cfg, key, value)
+                
         print(f"[*] Tuning finished | best val loss {tune_res['best_val_loss']:.4f} | config: {best}")
+        return self.fit(train_stories, train_points, val_stories, val_points, model_cfg, train_cfg)
 
-        fit_kwargs.update(best) # Optimal Values from tuner overwrite baseline defaults
-        return self.fit(train_stories, train_points, val_stories, val_points, **fit_kwargs)
-    
     # ------------------------------------------------------------ persistence
     def save_weights(self, save_path: str):
         """Serializes the trained model weights and architectural configuration to disk.

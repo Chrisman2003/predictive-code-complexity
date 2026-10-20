@@ -2,9 +2,6 @@ import random
 import itertools
 import torch
 from typing import Dict, List, Any, Optional
-from torch.utils.data import DataLoader
-from transformers import AutoTokenizer
-
 from src.models.transformer_pipeline.trainer import TransformerTrainer
 
 
@@ -53,7 +50,7 @@ class HyperparameterTuner:
         # Coarse Space
         search_space = {
             "head_lr": [3e-4, 1e-3, 3e-3],
-            "base_lr": [1e-5, 3e-5, 5e-5],
+            "backbone_lr": [1e-5, 3e-5, 5e-5],
             "weight_decay": [0.01, 0.05, 0.1],
             "dropout": [0.1, 0.2, 0.3],
             "mlp_head_width": [128, 256, 512],
