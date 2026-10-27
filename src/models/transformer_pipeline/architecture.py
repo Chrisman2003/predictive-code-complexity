@@ -97,17 +97,15 @@ class TransformerArchitecture(nn.Module):
         self.strategy = train_cfg.strategy
         self.unfreeze_layers_from = train_cfg.unfreeze_layers_from
 
-        
         if pretrained and config is None:
             self.backbone = AutoModel.from_pretrained(self.model_name, config=self.config)
         else:  # random init: used when restoring a checkpoint and in offline tests
             self.backbone = AutoModel.from_config(self.config)
  
         d_model = self.config.hidden_size
-
         activations = {"relu": nn.ReLU(), "gelu": nn.GELU(), "silu": nn.SiLU()}
         mapped_activation_fn = activations[self.activation_fn]
-        
+    
         self.head = nn.Sequential(
             nn.Linear(d_model, self.mlp_head_width),
             nn.LayerNorm(self.mlp_head_width),
@@ -115,6 +113,10 @@ class TransformerArchitecture(nn.Module):
             nn.Dropout(self.dropout_prob),
             CoralHead(self.mlp_head_width, self.num_classes) # Corrected to use CoralHead for ordinal regression
         )
+    
+        if self.pooling == "self-attentive":
+            self.attentive_pooler = nn.Linear(self.config.hidden_size, 1)
+    
 
 
     # ------------------------------------------------------------------ config
@@ -237,7 +239,7 @@ class TransformerArchitecture(nn.Module):
           embeddings            -> backbone_lr * llrd_factor ^ n_blocks             (lowest rate)
           transformer block_{i} -> backbone_lr * llrd_factor ^ (n_blocks - 1 - i)   (end block = backbone_lr)
           backbone_end          -> backbone_lr  (final norm, pooler, ...)
-          head                  -> head_lr  (defaults to backbone_lr)
+          head                  -> head_lr      (defaults to backbone_lr)
         
         Returns:
             List[Dict[str, Any]]: A list of dictionaries compatible with PyTorch optimizers 
@@ -276,7 +278,12 @@ class TransformerArchitecture(nn.Module):
         for idx in reversed(range(length)): # Add transformer blocks in reverse order (top layers first) with decayed learning rates
             add(f"block_{idx}", blocks[idx].parameters(), self.backbone_lr * (self.llrd_factor ** (length - 1 - idx)))
         add("backbone_end", other, self.backbone_lr) # Add the end-layer backbone parameters with base learning rate --> includes pooling
-        add("head", self.head.parameters(), self.head_lr) # Add the prediction head parameters with the specified head learning rate
+        
+        # Combine MLP head parameters with the self-attentive pooling neural network parameters
+        head_params = list(self.head.parameters())
+        if self.pooling == "self-attentive":
+            head_params.extend(list(self.attentive_pooler.parameters()))
+        add("head", head_params, self.head_lr) # Add the prediction head and pooler parameters with the specified head learning rate
 
         self._assert_param_coverage(groups)
         return groups
@@ -290,6 +297,8 @@ class TransformerArchitecture(nn.Module):
         sequence. It strictly utilizes the attention mask to ensure padding tokens do not influence the aggregated representation.
 
         Supported strategies:
+            - 'self-attentive': Learns a linear projection to assign an importance score to each token. These scores are normalized into a probability distribution via 
+            softmax (ignoring padding) to compute a dynamically weighted sum of the token embeddings.
             - 'mean': Averages the embeddings of all non-padding tokens.
             - 'max': Takes the element-wise maximum across all non-padding tokens.
             - 'eos': Selects the embedding of the last non-padding token (useful for GPT models).
@@ -310,7 +319,12 @@ class TransformerArchitecture(nn.Module):
             torch.Tensor: The pooled sequence embeddings of shape (batch_size, hidden_dim).
         """
         if self.pooling == "self-attentive":
-            raise NotImplementedError("Self-Attentive not implemented yet")
+            # Transformer --> Self-Attentive Pooling (NN Layer) --> MLP Head
+            # Self-Attentive Pooling (Backbone Output) = (batch_size, sequence_length, 768) --> (batch_size, sequence_length, 1)
+            scores = self.attentive_pooler(hidden).squeeze(-1) # Raw Attention scores for each token
+            scores = scores.masked_fill(attention_mask == 0, float("-inf")) # Padding Tokens receive 0 attention
+            weights = torch.softmax(scores, dim=1).unsqueeze(-1) # Probability Distribution on weights for final projection
+            return (hidden * weights).sum(dim=1) # Linear Projection on (token, weights) 
         elif self.pooling == "mean":
             m = attention_mask.unsqueeze(-1).to(hidden.dtype)
             return (hidden * m).sum(dim=1) / m.sum(dim=1).clamp(min=1.0)

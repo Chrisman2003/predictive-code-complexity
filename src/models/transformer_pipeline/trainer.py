@@ -443,9 +443,10 @@ class TransformerTrainer:
         )
 
         model = TransformerArchitecture(model_cfg, train_cfg, pretrained, model_config)
+        
         param_groups = model.build_llrd_param_groups()
         optimizer = torch.optim.AdamW(param_groups)
-
+        
         trainer = TransformerTrainer(
             model=model,
             train_loader=train_loader,

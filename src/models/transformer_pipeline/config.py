@@ -18,9 +18,9 @@ class ModelConfig:
 class TrainingConfig:
     """All tunable hyperparameters and execution configurations."""
     # Structural Hyperparameters
-    pooling: str = "cls"
+    pooling: str = "self-attentive"
     mlp_head_width: int = 256
-    activation_fn: str = "gelu" # 
+    activation_fn: str = "gelu"
     dropout_prob: float = 0.2
     
     # Optimization Hyperparameters

@@ -104,6 +104,8 @@ def setup_parser() -> argparse.ArgumentParser:
         help="Train or predict absolute story point complexity from User Stories"
     )
     
+    # NOTE: POSIX standard states to use separating long argument names with "-" --> Argpase automatically converts "-" to "_" for internal variable name separation.
+    # SOURCE: https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap12.html
     # ---------------------------------------------------------
     # Core Pipeline Flags
     # ---------------------------------------------------------
