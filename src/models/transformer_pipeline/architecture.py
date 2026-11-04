@@ -11,9 +11,6 @@ from .config import ModelConfig, TrainingConfig
 ---> Must incorporate last token as well for some view of the entire sequence
 - MULTIPLE LOSS FUNCTIONS: Coral-Ordinal Loss, Cross-Entropy Loss, MSE Loss (Standard Regression)
 """
-
-POOLING_CHOICES = ("cls", "eos", "mean", "max", "self-attentive")
-
 GENERATIVE_MODEL_TYPES = {
     "gpt2", "gpt_neo", "gptj", "gpt_neox", "llama", "mistral",
     "qwen2", "qwen3", "phi", "phi3", "gemma", "gemma2",
@@ -89,7 +86,7 @@ class TransformerArchitecture(nn.Module):
         self.dropout_prob = train_cfg.dropout_prob
         self.mlp_head_width = train_cfg.mlp_head_width 
         self.activation_fn = train_cfg.activation_fn
-        self.pooling = train_cfg.pooling if train_cfg.pooling in POOLING_CHOICES else None
+        self.pooling = train_cfg.pooling
         self.weight_decay = train_cfg.weight_decay
         self.backbone_lr = train_cfg.backbone_lr
         self.head_lr = train_cfg.head_lr
@@ -117,7 +114,6 @@ class TransformerArchitecture(nn.Module):
         if self.pooling == "self-attentive":
             self.attentive_pooler = nn.Linear(self.config.hidden_size, 1)
     
-
 
     # ------------------------------------------------------------------ config
     def get_init_config(self) -> Dict[str, Any]:

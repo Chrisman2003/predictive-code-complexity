@@ -2,8 +2,9 @@ import random
 import itertools
 import torch
 from typing import Dict, List, Any, Optional
+from dataclasses import replace
 from src.models.transformer_pipeline.trainer import TransformerTrainer
-
+from src.models.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace
 
 class HyperparameterTuner:
     """
@@ -11,12 +12,19 @@ class HyperparameterTuner:
     Phase 1: Coarse Random Search over broad search space.
     Phase 2: Focused Grid Search centered around top Phase 1 candidates.
     """
-    def __init__(self, train_dataset, val_dataset, model_name: str = "microsoft/codebert-base", base_config: Optional[Dict[str, any]] = None):
+    def __init__(
+        self, 
+        train_dataset, 
+        val_dataset, 
+        base_model_cfg: ModelConfig, 
+        base_train_cfg: TrainingConfig,
+        tuning_space: TuningSearchSpace
+    ):
         self.train_dataset = train_dataset
         self.val_dataset = val_dataset
-        self.model_name = model_name
-        self.base_config = base_config or {}
-
+        self.base_model_cfg = base_model_cfg
+        self.base_train_cfg = base_train_cfg
+        self.tuning_space = tuning_space # Injected Search Space
 
     def sample_random_config(self, space: Dict[str, List[Any]]) -> Dict[str, Any]:
         """Samples a single random hyperparameter configuration from a search space.
@@ -30,15 +38,14 @@ class HyperparameterTuner:
             Dict[str, Any]: A finalized configuration dictionary containing exactly one randomly selected value for each hyperparameter key.
         """
         return {k: self.rng.choice(v) for k, v in space.items()}
-
-    def execute_tuning(self, num_random_trials: int = 5, current_seed : int = 0) -> Dict[str, Any]:
+    
+    def execute_tuning(self, current_seed: int = 0) -> Dict[str, Any]:
         """Executes a two-phase hyperparameter optimization strategy.
 
         Performs an initial coarse random search over a predefined hyperparameter space, followed by a fine-grained grid search centered around the best configuration 
         discovered in the first phase. This hybrid approach efficiently explores the global parameter space before zeroing in on the optimal continuous values.
 
         Args:
-            num_random_trials (int, optional): The number of distinct configurations to sample during the Phase 1 coarse random search.
             current_seed (int, optional): The deterministic seed for the random number generator to ensure reproducible configuration sampling.
 
         Returns:
@@ -47,27 +54,10 @@ class HyperparameterTuner:
                 - 'best_val_loss' (float): The corresponding lowest validation loss achieved.
         """
         self.rng = random.Random(current_seed)
-        # Coarse Space
-        search_space = {
-            "head_lr": [3e-4, 1e-3, 3e-3],
-            "backbone_lr": [1e-5, 3e-5, 5e-5],
-            "weight_decay": [0.01, 0.05, 0.1],
-            "dropout": [0.1, 0.2, 0.3],
-            "mlp_head_width": [128, 256, 512],
-            "batch_size": [16, 32],
-        }
-        fixed_space = {
-            # Categorical Hyperparameters
-            "activation_fn" : "gelu",
-            "pooling" : "mean",
-            "num_classes" : 7,            
-            "unfreeze_layers_from" : 8,
-            "tune_epochs" : 15, # Epochs for Hyperparameter Tuning Trial (Not Full Training)
-            "tune_patience" : 5, # Patience for Hyperparameter Tuning Trial (Not Full Training)
-            "strategy" : "fullfreeze",
-            # Float Hyperparameters
-            "layer_decay_factor" : 0.9,
-        }
+        
+        # Pull parameters dynamically from the dataclass
+        search_space = self.tuning_space.get_search_space()
+        trials = self.tuning_space.num_random_trials
 
         best_score = float("inf")
         best_config = None
@@ -75,12 +65,11 @@ class HyperparameterTuner:
         # =========================================================
         # PHASE 1: COARSE RANDOM SEARCH
         # =========================================================
-        print(f"--- PHASE 1: Random Search ({num_random_trials} trials x seed = {current_seed}) ---")
-        for i in range(num_random_trials):
+        print(f"--- PHASE 1: Random Search ({trials} trials x seed = {current_seed}) ---")
+        for i in range(trials):
             cfg = self.sample_random_config(search_space)
-            # PASS THE PREFIX "random_" AND THE INDEX
-            score = self._evaluate_config({**fixed_space, **cfg}, f"random_{i+1}", current_seed)
-            print(f"Trial {i+1}/{num_random_trials} | Config: {cfg} | Val MAE: {score:.4f}")
+            score = self._evaluate_config(cfg, f"random_{i+1}", current_seed)
+            print(f"Trial {i+1}/{trials} | Config: {cfg} | Val Loss: {score:.4f}")
             if score < best_score:
                 best_score = score
                 best_config = cfg
@@ -106,13 +95,13 @@ class HyperparameterTuner:
         # 2. Generate all mathematical combinations (Cartesian Product)
         keys, values = zip(*grid_space.items())
         grid_combinations = [dict(zip(keys, v)) for v in itertools.product(*values)]
-        grid_combinations = [g for g in grid_combinations if g != best_config] # Remove the exact Phase 1 winner from the grid queue so we don't test it twice
+        grid_combinations = [g for g in grid_combinations if g != best_config]
 
         print(f"[*] Generated {len(grid_combinations)} new fine-tuned configurations.")
 
         # 3. Execute the Grid Search
         for i, grid_cfg in enumerate(grid_combinations):
-            score = self._evaluate_config({**fixed_space, **grid_cfg}, f"grid_{i+1}", current_seed)
+            score = self._evaluate_config(grid_cfg, f"grid_{i+1}", current_seed)
             print(f"Grid Trial {i+1}/{len(grid_combinations)} | Config: {grid_cfg} | Val Loss: {score:.4f}")
             if score < best_score:
                 best_score = score
@@ -120,7 +109,7 @@ class HyperparameterTuner:
 
         print(f"\n[+] FINAL WINNER: {best_config} (Loss: {best_score:.4f})")
         # Return the absolute best configuration mixed with the fixed constraints
-        return {"best_config": {**fixed_space, **best_config}, "best_val_loss": best_score}
+        return {"best_config": best_config, "best_val_loss": best_score}
 
 
     def _evaluate_config(self, cfg: Dict[str, Any], trial_id: str, current_seed: int) -> float:
@@ -139,23 +128,26 @@ class HyperparameterTuner:
             float: The lowest validation loss achieved by the model during the trial.
         """
 
-        params = {**self.base_config, **cfg}
-        # If a hyperparameter is present in cfg, it overrides the value in base_config.
-        # If a hyperparameter is omitted from cfg, it safely falls back to base_config.
-        
-        # the tuner names these tune_*; run_training names them epochs / patience
-        params["epochs"] = params.pop("tune_epochs")
-        params["patience"] = params.pop("tune_patience")
+        trial_model_cfg = replace(
+            self.base_model_cfg,
+            seed=current_seed,
+            run_dir=f"binaries/tuning/trial_{trial_id}_seed{current_seed}"
+        )
+
+        trial_train_cfg = replace(
+            self.base_train_cfg,
+            epochs=self.tuning_space.tune_epochs,
+            patience=self.tuning_space.tune_patience,
+            **cfg
+        )
 
         model, metrics = TransformerTrainer.run_training(
-            model_name=self.model_name,
+            model_cfg=trial_model_cfg,
+            train_cfg=trial_train_cfg,
             train_ds=self.train_dataset,
             val_ds=self.val_dataset,
-            seed=current_seed,
-            checkpoint_dir=f"binaries/tuning/trial_{trial_id}_seed{current_seed}",
-            **params,
         )
+        
         del model
-        torch.cuda.empty_cache() # Release VRAM to GPU Allocator after a Hyperparameter Tuning Run
+        torch.cuda.empty_cache() 
         return metrics["best_val_loss"]
-    

@@ -41,7 +41,7 @@ The repository acts as an end-to-end Machine Learning pipeline. It includes a cu
 | `EleutherAI/gpt-neox-20b`          | 20B  | ~301.67 GiB | 44 |
 
 # VRAM Estimation:
-pip install accelerate
+pip install accelerate \
 accelerate estimate-memory "HuggingFace model path"
 
 ## Datasets: 

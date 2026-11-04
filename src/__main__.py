@@ -12,7 +12,7 @@ from src.dataloader.build_dataset import run_mining_pipeline
 # Import pipeline runners
 from src.models.ranking_pipeline.pipeline import run_ranking_pipeline
 from src.models.transformer_pipeline.pipeline import TransformerPredictionPipeline
-from src.models.transformer_pipeline.config import ModelConfig, TrainingConfig
+from src.models.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace
 from src.dataloader.extractor import run_extraction_pipeline
 
 
@@ -24,8 +24,6 @@ def print_metrics(title: str, m: Dict[str, float]) -> None:
         print(f"Median baseline MAE {m['baseline_median_mae']:.3f} | Mean baseline MAE {m['baseline_mean_mae']:.3f} "
               f"| improvement vs median {m['improvement_vs_median_pct']:+.1f}% | SA {m['sa']:.1f}%")
  
-
-
 
 def load_dataset_file(filepath: str) -> Tuple[List[str], List[float]]:
     """
@@ -96,6 +94,7 @@ def setup_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable few-shot examples in the prompt"
     )
+
     # ==========================================
     # 2. PREDICTION PIPELINE SUBCOMMAND
     # ==========================================
@@ -104,18 +103,12 @@ def setup_parser() -> argparse.ArgumentParser:
         help="Train or predict absolute story point complexity from User Stories"
     )
     
-    # NOTE: POSIX standard states to use separating long argument names with "-" --> Argpase automatically converts "-" to "_" for internal variable name separation.
-    # SOURCE: https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap12.html
-    # ---------------------------------------------------------
     # Core Pipeline Flags
-    # ---------------------------------------------------------
     predict_parser.add_argument("--train", action="store_true", help="Trigger the training pipeline")
     predict_parser.add_argument("--train-data", type=str, help="Path to training dataset (.json, .jsonl or .csv)")
     predict_parser.add_argument("--val-data", type=str, help="Path to validation dataset (.json, .jsonl or .csv)")
     predict_parser.add_argument("--test-data", type=str, help="Optional held-out test set; evaluated ONCE after training")
-    predict_parser.add_argument("--tune", action="store_true", help="Run hyperparameter tuning before training")
-    predict_parser.add_argument("--tune-trials", type=int, default=6, help="Random-search trials when --tune is set")
-    predict_parser.add_argument("--tune-seeds", type=int, default=2, help="Seeds averaged per tuning config")
+    predict_parser.add_argument("--tune", action="store_true", help="Run hyperparameter tuning before training (uses config.py boundaries)")
     predict_parser.add_argument("--weights", type=str, default="binaries/story_point_model.pt", help="Path to save/load model weights")
     predict_parser.add_argument("--story", type=str, help="Single User Story text string to run inference on")
 
@@ -153,7 +146,7 @@ def setup_parser() -> argparse.ArgumentParser:
     
     # Freezing Strategy
     predict_parser.add_argument("--strategy", type=str, choices=["fullfreeze", "partialfreeze", "unfreeze"], help="Freezing strategy")
-    predict_parser.add_argument("--unfreeze-layers-from", type=int, help="Layer index to unfreeze from (for partialfreeze)")
+    predict_parser.add_argument("--unfreeze-layers-from", type=int, help="Layer index to unfreeze from (for partialfreeze)")   
     
     # ==========================================
     # 3. GENERATIVE PIPELINE SUBCOMMAND (Placeholder)
@@ -265,9 +258,6 @@ def main():
             #          "--head-type regression and are ignored.")
  
             print(f"[*] Initializing Prediction Pipeline Backbone: {args.model}") # | Head: {args.head_type}")
-            pipeline = TransformerPredictionPipeline(
-                model_name=args.model, max_length=args.max_length,
-            )
  
             print("================================================================================")
             print("STARTING STORY POINT PREDICTION PIPELINE TRAINING")
@@ -284,6 +274,8 @@ def main():
                 "resume_path": args.resume_path,
             }.items() if v is not None}
             model_cfg = ModelConfig(**model_kwargs)
+
+            pipeline = TransformerPredictionPipeline(model_cfg=model_cfg)
 
             train_kwargs = {k: v for k, v in {
                 "pooling": args.pooling,
@@ -304,6 +296,8 @@ def main():
             }.items() if v is not None}
             train_cfg = TrainingConfig(**train_kwargs)
 
+            tune_cfg = TuningSearchSpace()
+
             metrics = pipeline.tune_and_fit(
                 train_stories=train_stories,
                 train_points=train_points,
@@ -311,9 +305,8 @@ def main():
                 val_points=val_points,
                 model_cfg=model_cfg,
                 train_cfg=train_cfg,
+                tuning_space=tune_cfg,
                 run_tuning=args.tune,
-                tune_trials=args.tune_trials,
-                tune_seeds=args.tune_seeds,
             )
 
             # AUTOMATIC WEIGHT SAVING ON TRAINING COMPLETION (the trainer has already restored the best epoch)

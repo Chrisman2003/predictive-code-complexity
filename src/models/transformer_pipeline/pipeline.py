@@ -13,25 +13,22 @@ from src.models.transformer_pipeline.trainer import TransformerTrainer
 from src.models.transformer_pipeline.dataset import StoryPointDataset #, make_collate_fn
 from src.models.transformer_pipeline.hyperparameter_tuner import HyperparameterTuner
 from src.validation.metrics import compute_metrics
-from .config import TrainingConfig, ModelConfig
-
+from .config import TrainingConfig, ModelConfig, TuningSearchSpace
 
 
 CHECKPOINT_VERSION = 2  # 1 = old Linear(K-1) head; 2 = CORAL head + config-carrying checkpoint
-DEFAULT_SCALE = [1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 21.0]
 
 class TransformerPredictionPipeline:
     def __init__(
         self,
-        model_name: str = "microsoft/codebert-base",
-        scale: Optional[List[float]] = None,
-        max_length: int = 256,
+        model_cfg: ModelConfig,
     ):
-        self.model_name = model_name
-        self.scale = sorted(scale if scale is not None else DEFAULT_SCALE)
-        self.max_length = max_length
-        self.tokenizer = self._build_tokenizer(model_name)
+        self.model_name = model_cfg.model_name
+        self.scale = sorted(model_cfg.scale)
+        self.max_length = model_cfg.max_length
+        self.tokenizer = self._build_tokenizer(self.model_name)
         self.model = None
+
 
     # ------------------------------------------------------------ configuration
     @staticmethod
@@ -162,24 +159,27 @@ class TransformerPredictionPipeline:
         val_points: List[float],
         model_cfg: ModelConfig,
         train_cfg: TrainingConfig,
+        tuning_space: TuningSearchSpace,
         run_tuning: bool = False,
-        tune_trials: int = 6,
-        tune_seeds: int = 2,
     ) -> Dict[str, Any]:
         
         if not run_tuning:
             return self.fit(train_stories, train_points, val_stories, val_points, model_cfg, train_cfg)
 
-        if train_cfg.resume_path:
+        if model_cfg.resume_path:
             raise ValueError("--resume cannot be combined with --tune.")
 
         train_ds = self._make_dataset(train_stories, train_points)
         val_ds = self._make_dataset(val_stories, val_points)
 
         tuner = HyperparameterTuner(
-            train_ds, val_ds, model_name=model_cfg.model_name, base_train_cfg=train_cfg
+            train_dataset=train_ds, 
+            val_dataset=val_ds, 
+            base_model_cfg=model_cfg, 
+            base_train_cfg=train_cfg,
+            tuning_space=tuning_space
         )
-        tune_res = tuner.execute_tuning(num_random_trials=tune_trials, current_seed=tune_seeds)
+        tune_res = tuner.execute_tuning(current_seed=model_cfg.seed)
         
         # Update the TrainingConfig DATACLASS dynamically with the tuner's winning hyperparameters
         best = tune_res["best_config"]
@@ -191,7 +191,7 @@ class TransformerPredictionPipeline:
         return self.fit(train_stories, train_points, val_stories, val_points, model_cfg, train_cfg)
 
     # ------------------------------------------------------------ persistence
-    def save_weights(self, save_path: str):
+    def save_weights(self, save_path: str, model_cfg: ModelConfig, train_cfg: TrainingConfig):
         """Serializes the trained model weights and architectural configuration to disk.
 
         Saves a self-contained PyTorch checkpoint containing the model's state dictionary, structural initialization arguments, base Hugging Face identifier, ordinal point 
@@ -210,7 +210,8 @@ class TransformerPredictionPipeline:
         checkpoint = {
             "version": CHECKPOINT_VERSION,
             "model_state_dict": self.model.state_dict(),
-            "model_kwargs": self.model.get_init_config(),
+            "model_cfg": asdict(model_cfg),    # Save dataclass as dict
+            "train_cfg": asdict(train_cfg),    # Save dataclass as dict
             "model_name": self.model_name,
             "scale": self.scale,
             "max_length": self.max_length,
@@ -248,9 +249,21 @@ class TransformerPredictionPipeline:
         self.max_length = checkpoint["max_length"]
         self.tokenizer = self._build_tokenizer(self.model_name)   # tokenizer follows the checkpoint, not --model
 
-        kwargs = dict(checkpoint["model_kwargs"])
-        self.pooling = kwargs["pooling"]
-        self.model = TransformerArchitecture(**kwargs, pretrained=False)
+        # Retrieve the serialized configuration dictionaries
+        saved_model_cfg_dict = checkpoint.get("model_cfg", {})
+        saved_train_cfg_dict = checkpoint.get("train_cfg", {})
+        
+        # Reconstruct the dataclasses
+        loaded_model_cfg = ModelConfig(**saved_model_cfg_dict)
+        loaded_train_cfg = TrainingConfig(**saved_train_cfg_dict)
+
+        # Instantiate the model using the dataclasses
+        self.model = TransformerArchitecture(
+            config=loaded_model_cfg, 
+            train_cfg=loaded_train_cfg, 
+            pretrained=False
+        )
+        
         self.model.load_state_dict(checkpoint["model_state_dict"])
         self.model.to(device)
         self.model.eval()

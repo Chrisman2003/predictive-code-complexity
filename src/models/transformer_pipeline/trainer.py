@@ -75,33 +75,32 @@ class TransformerTrainer:
         train_loader: DataLoader, 
         val_loader: DataLoader,
         optimizer: torch.optim.Optimizer,
-        checkpoint_dir: str = "binaries/checkpoints",
+        model_cfg: ModelConfig,
+        train_cfg: TrainingConfig,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
-        epochs: int = 50,
-        patience: int = 12,
-        warmup_ratio: float = 0.1,
-        freeze_epochs: int = 3
     ):
         self.model = model.to(device)
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.optimizer = optimizer
-        self.checkpoint_dir = checkpoint_dir
-        self.device = device
-        self.epochs = epochs
+        self.checkpoint_dir = model_cfg.run_dir  # Mapped from ModelConfig
+        self.device = device        
+        # Hyperparameters mapped from TrainingConfig
+        self.epochs = train_cfg.epochs
         self.criterion = CoralOrdinalLoss()
-        self.early_stopping = EarlyStopping(patience=patience)
-        self.warmup_ratio = warmup_ratio
-        self.freeze_epochs = freeze_epochs 
-        os.makedirs(self.checkpoint_dir, exist_ok=True)
-        
+        self.early_stopping = EarlyStopping(patience=train_cfg.patience)
+        self.warmup_ratio = train_cfg.warmup_ratio
+        self.freeze_epochs = train_cfg.freeze_epochs
+
+        if self.checkpoint_dir:
+            os.makedirs(self.checkpoint_dir, exist_ok=True)
+
         # For reporting MAE in story points, not ranks
         self.scale = list(getattr(val_loader.dataset, "scale", []) or [])
-        
         # Defining Warmup steps: Transformers uniquely fragile at initialization
         self.steps_per_epoch = len(train_loader) # No. batches per epoch
-        self.total_steps = self.steps_per_epoch * epochs
-        self.frozen_steps = self.steps_per_epoch * min(freeze_epochs, epochs)
+        self.total_steps = self.steps_per_epoch * self.epochs
+        self.frozen_steps = self.steps_per_epoch * min(self.freeze_epochs, self.epochs)
         self.current_step = 0
 
         for group in self.optimizer.param_groups:
@@ -445,18 +444,21 @@ class TransformerTrainer:
         model = TransformerArchitecture(model_cfg, train_cfg, pretrained, model_config)
         
         param_groups = model.build_llrd_param_groups()
-        optimizer = torch.optim.AdamW(param_groups)
-        
+        opt_type = train_cfg.optimizer_type.lower()
+        if opt_type == "adamw":
+            optimizer = torch.optim.AdamW(param_groups)
+        elif opt_type == "adam":
+            optimizer = torch.optim.Adam(param_groups)
+        else:
+            raise ValueError(f"Unsupported optimizer type: {opt_type}")
+ 
         trainer = TransformerTrainer(
             model=model,
             train_loader=train_loader,
             val_loader=val_loader,
             optimizer=optimizer,
-            checkpoint_dir=model_cfg.run_dir,
-            epochs=train_cfg.epochs,
-            patience=train_cfg.patience,
-            warmup_ratio=train_cfg.warmup_ratio,
-            freeze_epochs=train_cfg.freeze_epochs,
+            model_cfg=model_cfg,
+            train_cfg=train_cfg,
         )
 
         metrics = trainer.train(resume_path=model_cfg.resume_path)
