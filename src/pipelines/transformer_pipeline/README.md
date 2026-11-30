@@ -8,6 +8,34 @@ Estimate Agile **story points** from the text of an issue by fine-tuning a pretr
 This package is the training and inference engine behind the `predict-complexity predict` command.
 
 
+## Package structure
+```
+src/pipelines/transformer_pipeline/
+  __init__.py               Top-level plug-and-play exports
+  config.py                 Dataclasses for model, training, and tuning search spaces
+  dataset/
+    __init__.py
+    ingestion.py            External ETL, repo fetching, static analysis, mining, and file loading
+    dataset.py              StoryPointDataset, build_tokenizer, and make_dataset helpers
+    collation.py            OrdinalDataCollator for dynamic batch padding
+    augmentations.py        Placeholder for text/story augmentations
+  models/
+    __init__.py
+    architecture.py         TransformerArchitecture with freezing and LLRD parameter grouping
+    pooling.py              SequencePooler (cls, eos, mean, max, self-attentive)
+    heads.py                CoralHead and MLP head builder
+    checkpoint.py           Versioned checkpoint persistence (save_weights, load_weights)
+  training/
+    __init__.py
+    losses.py               CoralOrdinalLoss
+    trainer.py              EarlyStopping, TransformerTrainer, fit, and run artifact helpers
+    tuner.py                Two-stage HyperparameterTuner and tune_and_fit entrypoint
+  inference/
+    __init__.py
+    predictor.py            TransformerPredictor and standalone predict/predict_proba/evaluate helpers
+```
+
+
 ## Data format
 Training, validation and test files are JSON (or JSONL / CSV) with one record per issue:
 ```json

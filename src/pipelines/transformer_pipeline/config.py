@@ -24,8 +24,10 @@ class TrainingConfig:
     pooling: Literal["cls", "eos", "mean", "max", "self-attentive"] = "self-attentive"
     activation_fn: Literal["gelu", "relu", "silu"] = "gelu"
     optimizer_type: Literal["adamw", "adam"] = "adamw"
-    #storypoint_head_type: Literal["coral", "regression"] = "coral"
-    #loss_function_type: Literal["mse", "cross_entropy"] = "mse"
+    head_type: Literal["coral", "regression"] = "coral"
+    regression_loss: Literal["huber", "mse", "mae"] = "huber"
+    huber_delta: float = 1.0
+    target_transform: Literal["none", "log1p"] = "none"
     
     # Schedule Hyperparameters
     batch_size: int = 16

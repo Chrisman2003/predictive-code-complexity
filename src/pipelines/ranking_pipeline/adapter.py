@@ -4,7 +4,7 @@ Calculates SLOC from code snippets without exposing code to prediction stages.
 """
 import re
 from typing import Dict, List, Tuple, Union
-from src.models.ranking_pipeline.schema import ParadigmImplementation, ProblemItem
+from src.pipelines.ranking_pipeline.schema import ParadigmImplementation, ProblemItem
 
 
 def compute_sloc(source_code: str) -> int:

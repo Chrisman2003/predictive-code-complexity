@@ -1,5 +1,5 @@
 import pytest
-from src.dataloader.static_analysers import CodeAnalyzer
+from src.pipelines.transformer_pipeline.dataset.ingestion import CodeAnalyzer
 
 def test_metric_extraction(tmp_path):
     """Verify SLOC and Cyclomatic complexity on a known dummy function."""

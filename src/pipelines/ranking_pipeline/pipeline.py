@@ -5,12 +5,12 @@ Called via the global CLI (src/cli.py) or standalone execution.
 
 from typing import List, Dict, Optional, Tuple
 
-from src.models.ranking_pipeline.adapter import HPCDatasetLoader
-from src.models.ranking_pipeline.evaluator import ExperimentEvaluator
-from src.models.ranking_pipeline.ollama_client import OllamaClient
-from src.models.ranking_pipeline.ranking_aggregator import RankingAggregator
-from src.models.ranking_pipeline.context_builder import ContextManager
-from src.models.ranking_pipeline.schema import PairwisePrediction
+from src.pipelines.ranking_pipeline.adapter import HPCDatasetLoader
+from src.pipelines.ranking_pipeline.evaluator import ExperimentEvaluator
+from src.pipelines.ranking_pipeline.ollama_client import OllamaClient
+from src.pipelines.ranking_pipeline.ranking_aggregator import RankingAggregator
+from src.pipelines.ranking_pipeline.context_builder import ContextManager
+from src.pipelines.ranking_pipeline.schema import PairwisePrediction
 
 
 # Default benchmark dataset using actual C++ snippets to test SLOC calculation

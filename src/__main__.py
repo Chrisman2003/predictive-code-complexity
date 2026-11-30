@@ -3,58 +3,28 @@ Global Command Line Interface for Predictive Code Complexity.
 Routes commands to the ranking, prediction, and generative pipelines.
 """
 import argparse
-import json
-import os
 import sys
-from typing import List, Tuple, Dict
-from src.dataloader.build_dataset import run_mining_pipeline
-
-# Import pipeline runners
-from src.models.ranking_pipeline.pipeline import run_ranking_pipeline
-from src.models.transformer_pipeline.pipeline import TransformerPredictionPipeline
-from src.models.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace
-from src.dataloader.extractor import run_extraction_pipeline
+from typing import Dict
+from src.pipelines.transformer_pipeline.dataset import (
+    build_tokenizer,
+    load_dataset_file,
+    run_extraction_pipeline,
+    run_mining_pipeline,
+)
+from src.pipelines.transformer_pipeline.inference import TransformerPredictor
+from src.pipelines.transformer_pipeline.models import save_weights
+from src.pipelines.transformer_pipeline.training import tune_and_fit
+from src.pipelines.ranking_pipeline.pipeline import run_ranking_pipeline
+from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace
 
 
 def print_metrics(title: str, m: Dict[str, float]) -> None:
-    """Pretty-print the dict returned by StoryPointPredictionPipeline.evaluate()."""
+    """Pretty-print the dict returned by TransformerPredictor.evaluate()."""
     print(f"--- {title} (n={m['n']}) ---")
     print(f"MAE {m['mae']:.3f} | MdAE {m['mdae']:.3f} | macro-MAE {m['macro_mae']:.3f} | pred std {m['pred_std']:.3f}")
     if "baseline_median_mae" in m:
         print(f"Median baseline MAE {m['baseline_median_mae']:.3f} | Mean baseline MAE {m['baseline_mean_mae']:.3f} "
               f"| improvement vs median {m['improvement_vs_median_pct']:+.1f}% | SA {m['sa']:.1f}%")
- 
-
-def load_dataset_file(filepath: str) -> Tuple[List[str], List[float]]:
-    """
-    Loads user stories and target story points from a JSON or CSV file.
-    Expected JSON format: [{"story": "...", "points": 3.0}, ...]
-    Expected CSV columns: 'story', 'points'
-    """
-    if not os.path.exists(filepath):
-        print(f"[!] Error: File not found at {filepath}")
-        sys.exit(1)
-
-    stories, points = [], []
-
-    if filepath.endswith(".json") or filepath.endswith(".jsonl"):
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            for item in data:
-                stories.append(item["story"])
-                points.append(float(item["points"]))
-
-    elif filepath.endswith(".csv"):
-        import pandas as pd
-        df = pd.read_csv(filepath)
-        stories = df["story"].astype(str).tolist()
-        points = df["points"].astype(float).tolist()
-
-    else:
-        print(f"[!] Error: Unsupported file format '{filepath}'. Use .json or .csv.")
-        sys.exit(1)
-
-    return stories, points
 
 
 def setup_parser() -> argparse.ArgumentParser:
@@ -128,7 +98,11 @@ def setup_parser() -> argparse.ArgumentParser:
     # TRAINING CONFIGURATION (Maps directly to TrainingConfig)
     # ---------------------------------------------------------
     # Structural Hyperparameters
-    predict_parser.add_argument("--pooling", type=str, choices=["cls", "eos", "mean", "max"], help="Pooling over backbone outputs")
+    predict_parser.add_argument("--pooling", type=str, choices=["cls", "eos", "mean", "max", "self-attentive"], help="Pooling over backbone outputs")
+    predict_parser.add_argument("--head-type", type=str, choices=["coral", "regression"], help="Output head type (ordinal CORAL or continuous regression)")
+    predict_parser.add_argument("--regression-loss", type=str, choices=["huber", "mse", "mae"], help="Loss function for the regression head")
+    predict_parser.add_argument("--huber-delta", type=float, help="Delta threshold for Huber regression loss")
+    predict_parser.add_argument("--target-transform", type=str, choices=["none", "log1p"], help="Target transform applied during regression training")
     predict_parser.add_argument("--mlp-head-width", type=int, help="Width of the hidden layer in the head")
     predict_parser.add_argument("--activation-fn", type=str, choices=["gelu", "relu", "silu"], help="Activation function in the head")
     predict_parser.add_argument("--dropout-prob", type=float, help="Head dropout probability")
@@ -251,19 +225,6 @@ def main():
             print(f"[*] Loading validation data from: {args.val_data}")
             val_stories, val_points = load_dataset_file(args.val_data)
  
-            #if args.head_type == "ordinal" and (
-            #    args.target_transform != "none" or args.regression_loss or args.huber_delta is not None
-            #):
-            #    print("[!] --target-transform / --regression-loss / --huber-delta only apply to "
-            #          "--head-type regression and are ignored.")
- 
-            print(f"[*] Initializing Prediction Pipeline Backbone: {args.model}") # | Head: {args.head_type}")
- 
-            print("================================================================================")
-            print("STARTING STORY POINT PREDICTION PIPELINE TRAINING")
-            print(f"Backbone: {args.model} | Hyperparameter Tuning: {args.tune}")
-            print("================================================================================")
-
             # Create configs, using argparse values only if explicitly provided
             model_kwargs = {k: v for k, v in {
                 "model_name": args.model, 
@@ -274,11 +235,14 @@ def main():
                 "resume_path": args.resume_path,
             }.items() if v is not None}
             model_cfg = ModelConfig(**model_kwargs)
-
-            pipeline = TransformerPredictionPipeline(model_cfg=model_cfg)
+            tokenizer = build_tokenizer(model_cfg.model_name)
 
             train_kwargs = {k: v for k, v in {
                 "pooling": args.pooling,
+                "head_type": args.head_type,
+                "regression_loss": args.regression_loss,
+                "huber_delta": args.huber_delta,
+                "target_transform": args.target_transform,
                 "mlp_head_width": args.mlp_head_width,
                 "activation_fn": args.activation_fn,
                 "dropout_prob": args.dropout_prob,
@@ -296,9 +260,24 @@ def main():
             }.items() if v is not None}
             train_cfg = TrainingConfig(**train_kwargs)
 
+            if train_cfg.head_type == "coral" and (
+                args.target_transform not in (None, "none")
+                or args.regression_loss is not None
+                or args.huber_delta is not None
+            ):
+                print("[!] --target-transform / --regression-loss / --huber-delta only apply to "
+                      "--head-type regression and are ignored.")
+
+            print(f"[*] Initializing Prediction Pipeline Backbone: {args.model} | Head: {train_cfg.head_type}")
+
+            print("================================================================================")
+            print("STARTING STORY POINT PREDICTION PIPELINE TRAINING")
+            print(f"Backbone: {args.model} | Head: {train_cfg.head_type} | Hyperparameter Tuning: {args.tune}")
+            print("================================================================================")
+
             tune_cfg = TuningSearchSpace()
 
-            metrics = pipeline.tune_and_fit(
+            model, metrics = tune_and_fit(
                 train_stories=train_stories,
                 train_points=train_points,
                 val_stories=val_stories,
@@ -307,23 +286,54 @@ def main():
                 train_cfg=train_cfg,
                 tuning_space=tune_cfg,
                 run_tuning=args.tune,
+                tokenizer=tokenizer,
             )
 
             # AUTOMATIC WEIGHT SAVING ON TRAINING COMPLETION (the trainer has already restored the best epoch)
-            pipeline.save_weights(weights_path)
+            save_weights(model, weights_path, model_cfg, train_cfg)
 
             print("================================================================================")
-            print(f"TRAINING COMPLETE | Best epoch: {metrics.get('best_epoch')} | "
-                  f"Val Loss: {metrics.get('best_val_loss', 0.0):.4f} | "
-                  f"Val MAE (points): {metrics.get('val_mae', 0.0):.4f} | "
-                  f"Val MAE (rank): {metrics.get('val_mae_rank', 0.0):.4f}")
+            summary_msg = (
+                f"TRAINING COMPLETE | Best epoch: {metrics.get('best_epoch')} | "
+                f"Val Loss: {metrics.get('best_val_loss', 0.0):.4f} | "
+                f"Val MAE (points): {metrics.get('val_mae', 0.0):.4f}"
+            )
+            if train_cfg.head_type == "coral":
+                summary_msg += f" | Val MAE (rank): {metrics.get('val_mae_rank', 0.0):.4f}"
+            print(summary_msg)
             print("================================================================================")
- 
-            print_metrics("VALIDATION", pipeline.evaluate(val_stories, val_points, train_points))
+
+            predictor = TransformerPredictor(
+                model=model,
+                model_cfg=model_cfg,
+                tokenizer=tokenizer,
+                train_cfg=train_cfg,
+            )
+            print_metrics("VALIDATION", predictor.evaluate(val_stories, val_points, train_points))
             if args.test_data:
                 print(f"[*] Loading test data from: {args.test_data}")
                 test_stories, test_points = load_dataset_file(args.test_data)
-                print_metrics("TEST", pipeline.evaluate(test_stories, test_points, train_points))
+                print_metrics("TEST", predictor.evaluate(test_stories, test_points, train_points))
+
+        elif args.story:
+            predictor = TransformerPredictor.from_checkpoint(weights_path)
+            predicted_point = predictor.predict([args.story])[0]
+            print(f"\n[+] Input Story: {args.story}")
+            print(f"[+] Predicted Story Points: {predicted_point}\n")
+
+        elif args.test_data:
+            predictor = TransformerPredictor.from_checkpoint(weights_path)
+            print(f"[*] Loading test data from: {args.test_data}")
+            test_stories, test_points = load_dataset_file(args.test_data)
+            train_points = None
+            if args.train_data:
+                print(f"[*] Loading reference training data from: {args.train_data}")
+                _, train_points = load_dataset_file(args.train_data)
+            print_metrics("TEST", predictor.evaluate(test_stories, test_points, train_points))
+
+        else:
+            print("[!] Error: Specify --train (with --train-data and --val-data), --story, or --test-data.")
+            sys.exit(1)
     
     elif args.command == "generate":
         print("[!] Generative pipeline is not yet implemented.")

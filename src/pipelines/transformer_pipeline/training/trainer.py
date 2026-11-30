@@ -1,19 +1,76 @@
+import json
 import math
 import os
-import torch
-import os
 import random
+import re
+import time
+from dataclasses import asdict
 import numpy as np
+import torch
 from typing import Any, Dict, List, Optional, Tuple
 from torch.utils.data import DataLoader
-from transformers import PretrainedConfig, AutoTokenizer
-from src.models.transformer_pipeline.dataset import OrdinalDataCollator
-from src.models.transformer_pipeline.architecture import TransformerArchitecture
-from torch.utils.data import DataLoader
-from typing import Dict, Any, Tuple, Optional
+from transformers import PretrainedConfig, PreTrainedTokenizerBase
 from tqdm.auto import tqdm
-from src.models.transformer_pipeline.architecture import CoralOrdinalLoss
-from .config import ModelConfig, TrainingConfig
+from src.pipelines.transformer_pipeline.dataset.collation import OrdinalDataCollator
+from src.pipelines.transformer_pipeline.dataset.dataset import build_tokenizer, make_dataset
+from src.pipelines.transformer_pipeline.models.architecture import TransformerArchitecture
+from src.pipelines.transformer_pipeline.models.heads import transform_targets, invert_targets
+from src.pipelines.transformer_pipeline.training.losses import build_loss_fn
+from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig
+
+
+def default_run_dir(model_name: str, seed: int) -> str:
+    """Generates a unique, filesystem-safe directory path for saving run artifacts.
+
+    Sanitizes the Hugging Face model identifier by replacing special characters (like slashes) with
+    hyphens, then appends a readable timestamp and the explicit random seed so repeated or
+    concurrent training runs do not overwrite each other's checkpoints or logs.
+
+    Args:
+        model_name (str): Hugging Face model identifier (e.g., 'microsoft/codebert-base').
+        seed (int): Random seed used for this specific training run.
+
+    Returns:
+        str: Formatted relative path for the output directory
+            (e.g., 'binaries/runs/microsoft-codebert-base_2026-10-12_09.17.00_seed42').
+    """
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", model_name).strip("-")
+    timestamp = time.strftime("%Y-%m-%d_%H.%M.%S")
+    return os.path.join("binaries", "runs", f"{slug}_{timestamp}_seed{seed}")
+
+
+def write_run_config(
+    run_dir: str,
+    model: TransformerArchitecture,
+    model_cfg: ModelConfig,
+    train_cfg: TrainingConfig,
+    metrics: Dict[str, Any],
+) -> None:
+    """Serializes the complete training configuration and final metrics to a JSON file.
+
+    Captures model architecture identifiers, preprocessing parameters, training hyperparameters,
+    and resulting validation metrics into `run_config.json` within `run_dir` to ensure every
+    experiment is documented and reproducible.
+
+    Args:
+        run_dir (str): Directory path where `run_config.json` will be saved.
+        model (TransformerArchitecture): Trained model instance.
+        model_cfg (ModelConfig): Model and execution configuration dataclass.
+        train_cfg (TrainingConfig): Training hyperparameters dataclass.
+        metrics (Dict[str, Any]): Best-epoch validation metrics dictionary.
+    """
+    os.makedirs(run_dir, exist_ok=True)
+    record = {
+        "model_name": model_cfg.model_name,
+        "head_type": model.head_type,
+        "pooling": model.pooling,
+        "max_length": model_cfg.max_length,
+        "scale": sorted(model_cfg.scale),
+        "hyperparameters": {**asdict(model_cfg), **asdict(train_cfg)},
+        "metrics": metrics,
+    }
+    with open(os.path.join(run_dir, "run_config.json"), "w", encoding="utf-8") as f:
+        json.dump(record, f, indent=2)
 
 
 class EarlyStopping:
@@ -87,7 +144,9 @@ class TransformerTrainer:
         self.device = device        
         # Hyperparameters mapped from TrainingConfig
         self.epochs = train_cfg.epochs
-        self.criterion = CoralOrdinalLoss()
+        self.head_type = train_cfg.head_type
+        self.target_transform = train_cfg.target_transform
+        self.criterion = build_loss_fn(train_cfg)
         self.early_stopping = EarlyStopping(patience=train_cfg.patience)
         self.warmup_ratio = train_cfg.warmup_ratio
         self.freeze_epochs = train_cfg.freeze_epochs
@@ -177,8 +236,27 @@ class TransformerTrainer:
             "lr_head": head[0] if head else self.optimizer.param_groups[0]["lr"],
             "lr_bb": max(backbone) if backbone else 0.0,
         }
-    
+
     # ------------------------------------------------------------ evaluation
+    def _compute_loss(self, outputs, batch):
+        """Computes the training or validation loss for the active head type.
+
+        Selects raw regression targets (applying any configured target transform) or binary
+        ordinal labels depending on the configured head architecture.
+
+        Args:
+            outputs: Raw model output tensor for the current batch.
+            batch: Collated batch dictionary containing target tensors.
+
+        Returns:
+            Scalar loss tensor for the batch.
+        """
+        if self.head_type == "regression":
+            targets = transform_targets(batch["raw_point"].to(self.device), self.target_transform)
+            return self.criterion(outputs, targets)
+        labels = batch["ordinal_labels"].to(self.device)
+        return self.criterion(outputs, labels)
+
     @torch.no_grad()
     def evaluate(self, loader: DataLoader) -> Dict[str, float]:
         """Evaluates the model on a given dataset to compute loss and accuracy metrics.
@@ -201,8 +279,35 @@ class TransformerTrainer:
                   (useful for identifying mode collapse where it approaches 0.0).
         """
         self.model.eval()
+        if self.head_type == "regression":
+            loss_sum, ae_pts, count = 0.0, 0.0, 0
+            all_preds = []
+            for batch in loader:
+                input_ids = batch["input_ids"].to(self.device)
+                mask = batch["attention_mask"].to(self.device)
+                raw = batch["raw_point"].to(self.device)
+
+                outputs = self.model(input_ids, mask)
+                loss = self._compute_loss(outputs, batch)
+                pred_pts = invert_targets(outputs.squeeze(-1), self.target_transform)
+
+                bs = input_ids.size(0)
+                loss_sum += loss.item() * bs
+                ae_pts += torch.abs(pred_pts - raw).sum().item()
+                all_preds.append(pred_pts.cpu())
+                count += bs
+
+            pred = torch.cat(all_preds).float()
+            return {
+                "loss": loss_sum / count,
+                "mae_points": ae_pts / count,
+                "mae_rank": float("nan"),
+                "pred_rank_std": float("nan"),
+                "pred_pts_std": pred.std().item() if count > 1 else 0.0,
+            }
+
         scale_t = torch.tensor(self.scale, device=self.device) if self.scale else None
- 
+
         loss_sum, ae_rank, ae_pts, count = 0.0, 0.0, 0.0, 0 # Accumulate data over running loop
         all_ranks = []
         for batch in loader:
@@ -210,11 +315,11 @@ class TransformerTrainer:
             mask = batch["attention_mask"].to(self.device)
             labels = batch["ordinal_labels"].to(self.device)
             ranks = batch["target_rank"].to(self.device)
- 
+
             logits = self.model(input_ids, mask)
             loss = self.criterion(logits, labels)
             pred_ranks = (torch.sigmoid(logits) > 0.5).sum(dim=1)
- 
+
             bs = input_ids.size(0)
             loss_sum += loss.item() * bs
             ae_rank += torch.abs(pred_ranks - ranks).sum().item()
@@ -223,7 +328,7 @@ class TransformerTrainer:
                 ae_pts += torch.abs(scale_t[pred_ranks] - raw).sum().item()
             all_ranks.append(pred_ranks.cpu())
             count += bs
- 
+
         pred = torch.cat(all_ranks).float() # Vector of predictions, by batch
         # Map predictions to real points for business variance tracking
         pred_pts_std = float("nan")
@@ -242,13 +347,23 @@ class TransformerTrainer:
 
     # ----------------------------------------------------------- checkpoints
     def resume_from_checkpoint(self, checkpoint_path: str) -> int:
+        """Restores model, optimizer, and early-stopping state from a saved checkpoint.
+
+        Reads the serialized training snapshot if present, loads parameter and optimizer states onto the configured device, and restores best-epoch tracking metrics.
+
+        Args:
+            checkpoint_path (str): Filesystem path to the checkpoint file to resume from.
+
+        Returns:
+            int: The 0-based epoch index at which training should resume, or 0 if no checkpoint exists at the given path.
+        """
         if not os.path.exists(checkpoint_path):
             print(f"[!] Checkpoint not found at {checkpoint_path}")
             return 0
- 
+
         print(f"[*] Resuming training from {checkpoint_path}...")
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
- 
+
         self.model.load_state_dict(checkpoint["model_state_dict"])
         self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         for group in self.optimizer.param_groups:
@@ -260,12 +375,20 @@ class TransformerTrainer:
         self.best_epoch = checkpoint.get("best_epoch", -1)
         self.early_stopping.best_loss = self.best_val_loss
         self.early_stopping.counter = checkpoint.get("early_stopping_counter", 0)
- 
+
         resumed_epoch = checkpoint["epoch"] + 1
         print(f"[+] Successfully restored. Resuming at epoch {resumed_epoch}.")
         return resumed_epoch
- 
+
     def _save_latest(self, epoch: int, val: Dict[str, float]) -> None:
+        """Saves the latest training checkpoint to enable mid-run resumption.
+
+        Serializes the current epoch, model weights, optimizer state, step counter, best validation metrics, early-stopping counter, and model architecture metadata.
+
+        Args:
+            epoch (int): The 0-based index of the epoch that just completed.
+            val (Dict[str, float]): Validation metric dictionary from the completed epoch.
+        """
         get_cfg = getattr(self.model, "get_init_config", None)
         checkpoint = {
             "epoch": epoch,
@@ -305,7 +428,7 @@ class TransformerTrainer:
         start_epoch = 0
         if resume_path:
             start_epoch = self.resume_from_checkpoint(resume_path)
- 
+
         for epoch in range(start_epoch, self.epochs):
             # Two-phase protocol, derived from the epoch number every epoch so that
             # a resumed run always gets the right freeze state.
@@ -314,7 +437,7 @@ class TransformerTrainer:
             self.model.train()
             if frozen:
                 self.model.backbone.eval()  # Only Transformer head is trained
- 
+
             train_loss = 0.0
             progress_bar = tqdm(
                 self.train_loader,
@@ -322,40 +445,45 @@ class TransformerTrainer:
                 leave=True,
                 unit="batch",
             )
- 
+
             for batch in progress_bar:
                 input_ids = batch["input_ids"].to(self.device)
                 mask = batch["attention_mask"].to(self.device)
-                labels = batch["ordinal_labels"].to(self.device)
- 
+
                 self._set_lr(self.current_step) # Throttle learning rate based on factor defined by warm-up state
                 self.optimizer.zero_grad() # Old Gradients are cleared
-                logits = self.model(input_ids, mask)
-                loss = self.criterion(logits, labels)
- 
+                outputs = self.model(input_ids, mask)
+                loss = self._compute_loss(outputs, batch)
+
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
- 
+
                 self.optimizer.step()
                 self.current_step += 1
- 
+
                 batch_loss = loss.item()
                 train_loss += batch_loss * input_ids.size(0)
- 
+
                 lrs = self._lr_summary()
                 progress_bar.set_postfix({
                     "batch_loss": f"{batch_loss:.4f}",
                     "lr_head": f"{lrs['lr_head']:.2e}",
                     "lr_bb": f"{lrs['lr_bb']:.2e}",
                 })
- 
+
             train_loss /= len(self.train_loader.dataset)
             val = self.evaluate(self.val_loader)
-            tqdm.write(
-                f"    └─ [Summary] Train Loss: {train_loss:.4f} | Val Loss: {val['loss']:.4f}\n"
-                f"    └─ [Points]  Val MAE: {val['mae_points']:.4f} | Pred std dev: {val['pred_pts_std']:.3f}\n"
-                f"    └─ [Rank]    Val MAE: {val['mae_rank']:.4f} | Pred std dev: {val['pred_rank_std']:.3f}"
-            )
+            if self.head_type == "coral":
+                tqdm.write(
+                    f"    └─ [Summary] Train Loss: {train_loss:.4f} | Val Loss: {val['loss']:.4f}\n"
+                    f"    └─ [Points]  Val MAE: {val['mae_points']:.4f} | Pred std dev: {val['pred_pts_std']:.3f}\n"
+                    f"    └─ [Rank]    Val MAE: {val['mae_rank']:.4f} | Pred std dev: {val['pred_rank_std']:.3f}"
+                )
+            else:
+                tqdm.write(
+                    f"    └─ [Summary] Train Loss: {train_loss:.4f} | Val Loss: {val['loss']:.4f}\n"
+                    f"    └─ [Points]  Val MAE: {val['mae_points']:.4f} | Pred std dev: {val['pred_pts_std']:.3f}"
+                )
         
             if val["loss"] < self.best_val_loss:
                 self.best_val_loss = val["loss"]
@@ -364,27 +492,27 @@ class TransformerTrainer:
                 self.best_epoch = epoch
                 torch.save(self.model.state_dict(), os.path.join(self.checkpoint_dir, "best_model.pt"))
                 tqdm.write("    └─ [*] New best model saved!")
- 
+
             stop = self.early_stopping.check(val["loss"])
             self._save_latest(epoch, val)  # after early_stopping.check so the counter is current
- 
+
             if stop:
                 print(f"Early stopping triggered at Epoch {epoch + 1}")
                 break
- 
+
         # Ship the BEST epoch, not the last one.
         best_path = os.path.join(self.checkpoint_dir, "best_model.pt")
         if os.path.exists(best_path):
             self.model.load_state_dict(torch.load(best_path, map_location=self.device))
             print(f"[+] Restored best weights (epoch {self.best_epoch + 1}) from {best_path}")
- 
+
         return {
             "best_val_loss": self.best_val_loss,
             "val_mae": self.best_val_mae_points,   # NOTE: now story points, was ranks
             "val_mae_rank": self.best_val_mae_rank,
             "best_epoch": self.best_epoch + 1,     # 1-based
         }
-    
+
     # ----------------------------------------------------------------- runner  
     @staticmethod
     def set_seed(seed: int) -> None:
@@ -401,7 +529,6 @@ class TransformerTrainer:
         os.environ["PYTHONHASHSEED"] = str(seed)
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
-
 
     @staticmethod
     def run_training(
@@ -426,6 +553,7 @@ class TransformerTrainer:
                 - A dictionary of validation metrics from the best epoch.
         """
         TransformerTrainer.set_seed(model_cfg.seed)
+        model_cfg.run_dir = model_cfg.run_dir or default_run_dir(model_cfg.model_name, model_cfg.seed)
 
         collate = OrdinalDataCollator(tokenizer=train_ds.tokenizer) # Reproducibility
         generator = torch.Generator() # Random Number Generator
@@ -451,7 +579,7 @@ class TransformerTrainer:
             optimizer = torch.optim.Adam(param_groups)
         else:
             raise ValueError(f"Unsupported optimizer type: {opt_type}")
- 
+
         trainer = TransformerTrainer(
             model=model,
             train_loader=train_loader,
@@ -463,3 +591,67 @@ class TransformerTrainer:
 
         metrics = trainer.train(resume_path=model_cfg.resume_path)
         return model, metrics
+
+
+def fit(
+    train_stories: List[str],
+    train_points: List[float],
+    val_stories: List[str],
+    val_points: List[float],
+    model_cfg: ModelConfig,
+    train_cfg: TrainingConfig,
+    tokenizer: Optional[PreTrainedTokenizerBase] = None,
+    pretrained: bool = True,
+    model_config: Optional[PretrainedConfig] = None,
+) -> Tuple[TransformerArchitecture, Dict[str, Any]]:
+    """Executes the direct training process with explicit manual hyperparameters.
+
+    Bypasses automated hyperparameter search to train the model using explicitly provided
+    configuration values. Converts raw text and point lists into PyTorch datasets, resolves the
+    artifact directory, invokes `TransformerTrainer.run_training`, sets the model to eval mode,
+    and serializes `run_config.json` to disk.
+
+    Args:
+        train_stories (List[str]): Training user story texts.
+        train_points (List[float]): Training story point labels.
+        val_stories (List[str]): Validation user story texts.
+        val_points (List[float]): Validation story point labels.
+        model_cfg (ModelConfig): Model and execution configuration.
+        train_cfg (TrainingConfig): Training hyperparameters.
+        tokenizer (Optional[PreTrainedTokenizerBase], optional): Pre-built tokenizer to reuse.
+            Built from `model_cfg.model_name` when omitted.
+        pretrained (bool, optional): Whether to load pretrained backbone weights. Defaults to True.
+        model_config (Optional[PretrainedConfig], optional): Optional backbone config override.
+
+    Returns:
+        Tuple[TransformerArchitecture, Dict[str, Any]]: Trained model in eval mode and best-epoch
+            validation metrics including `run_dir`.
+    """
+    tok = tokenizer if tokenizer is not None else build_tokenizer(model_cfg.model_name)
+    train_ds = make_dataset(train_stories, train_points, model_cfg, tokenizer=tok)
+    val_ds = make_dataset(val_stories, val_points, model_cfg, tokenizer=tok)
+    model_cfg.run_dir = model_cfg.run_dir or default_run_dir(model_cfg.model_name, model_cfg.seed)
+
+    model, metrics = TransformerTrainer.run_training(
+        model_cfg=model_cfg,
+        train_cfg=train_cfg,
+        train_ds=train_ds,
+        val_ds=val_ds,
+        pretrained=pretrained,
+        model_config=model_config,
+    )
+    model.eval()
+    metrics["run_dir"] = model_cfg.run_dir
+
+    write_run_config(
+        run_dir=model_cfg.run_dir,
+        model=model,
+        model_cfg=model_cfg,
+        train_cfg=train_cfg,
+        metrics=metrics,
+    )
+    return model, metrics
+
+
+TransformerTrainer.fit = staticmethod(fit)
+

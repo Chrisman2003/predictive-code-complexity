@@ -8,7 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from typing import Dict, Optional
-from src.models.ranking_pipeline.prompts import PromptFactory
+from src.pipelines.ranking_pipeline.prompts import PromptFactory
 
 class OllamaClient:
     """

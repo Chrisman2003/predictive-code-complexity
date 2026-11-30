@@ -1,10 +1,14 @@
 import random
 import itertools
 import torch
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 from dataclasses import replace
-from src.models.transformer_pipeline.trainer import TransformerTrainer
-from src.models.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace
+from transformers import PretrainedConfig, PreTrainedTokenizerBase
+from src.pipelines.transformer_pipeline.dataset.dataset import build_tokenizer, make_dataset
+from src.pipelines.transformer_pipeline.models.architecture import TransformerArchitecture
+from src.pipelines.transformer_pipeline.training.trainer import TransformerTrainer, fit
+from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace
+
 
 class HyperparameterTuner:
     """
@@ -18,13 +22,17 @@ class HyperparameterTuner:
         val_dataset, 
         base_model_cfg: ModelConfig, 
         base_train_cfg: TrainingConfig,
-        tuning_space: TuningSearchSpace
+        tuning_space: TuningSearchSpace,
+        pretrained: bool = True,
+        model_config: Optional[PretrainedConfig] = None,
     ):
         self.train_dataset = train_dataset
         self.val_dataset = val_dataset
         self.base_model_cfg = base_model_cfg
         self.base_train_cfg = base_train_cfg
         self.tuning_space = tuning_space # Injected Search Space
+        self.pretrained = pretrained
+        self.model_config = model_config
 
     def sample_random_config(self, space: Dict[str, List[Any]]) -> Dict[str, Any]:
         """Samples a single random hyperparameter configuration from a search space.
@@ -38,7 +46,7 @@ class HyperparameterTuner:
             Dict[str, Any]: A finalized configuration dictionary containing exactly one randomly selected value for each hyperparameter key.
         """
         return {k: self.rng.choice(v) for k, v in space.items()}
-    
+
     def execute_tuning(self, current_seed: int = 0) -> Dict[str, Any]:
         """Executes a two-phase hyperparameter optimization strategy.
 
@@ -111,7 +119,6 @@ class HyperparameterTuner:
         # Return the absolute best configuration mixed with the fixed constraints
         return {"best_config": best_config, "best_val_loss": best_score}
 
-# TEST
     def _evaluate_config(self, cfg: Dict[str, Any], trial_id: str, current_seed: int) -> float:
         """Evaluates a single hyperparameter configuration via a short training run.
 
@@ -146,8 +153,105 @@ class HyperparameterTuner:
             train_cfg=trial_train_cfg,
             train_ds=self.train_dataset,
             val_ds=self.val_dataset,
+            pretrained=self.pretrained,
+            model_config=self.model_config,
         )
         
         del model
         torch.cuda.empty_cache() 
         return metrics["best_val_loss"]
+
+
+def tune_and_fit(
+    train_stories: List[str],
+    train_points: List[float],
+    val_stories: List[str],
+    val_points: List[float],
+    model_cfg: ModelConfig,
+    train_cfg: TrainingConfig,
+    tuning_space: TuningSearchSpace,
+    run_tuning: bool = False,
+    tokenizer: Optional[PreTrainedTokenizerBase] = None,
+    pretrained: bool = True,
+    model_config: Optional[PretrainedConfig] = None,
+) -> Tuple[TransformerArchitecture, Dict[str, Any]]:
+    """Optionally tunes hyperparameters and trains the final model on the provided splits.
+
+    Runs a two-phase hyperparameter search when tuning is enabled, updates `train_cfg` in-place
+    with the winning hyperparameter values, and executes the final training run via `fit()`.
+
+    Args:
+        train_stories (List[str]): Training user story texts.
+        train_points (List[float]): Training story point labels.
+        val_stories (List[str]): Validation user story texts.
+        val_points (List[float]): Validation story point labels.
+        model_cfg (ModelConfig): Model and execution configuration.
+        train_cfg (TrainingConfig): Training hyperparameters to use or tune (mutated in-place
+            with winning values when `run_tuning=True`).
+        tuning_space (TuningSearchSpace): Search space bounds and trial budget for tuning.
+        run_tuning (bool, optional): Whether to run hyperparameter search before final training.
+            Defaults to False.
+        tokenizer (Optional[PreTrainedTokenizerBase], optional): Pre-built tokenizer to reuse.
+        pretrained (bool, optional): Whether to load pretrained backbone weights. Defaults to True.
+        model_config (Optional[PretrainedConfig], optional): Optional backbone config override.
+
+    Returns:
+        Tuple[TransformerArchitecture, Dict[str, Any]]: Trained model in eval mode and best-epoch
+            validation metrics including `run_dir`.
+
+    Raises:
+        ValueError: If checkpoint resumption (`model_cfg.resume_path`) is combined with tuning.
+    """
+    if not run_tuning:
+        return fit(
+            train_stories=train_stories,
+            train_points=train_points,
+            val_stories=val_stories,
+            val_points=val_points,
+            model_cfg=model_cfg,
+            train_cfg=train_cfg,
+            tokenizer=tokenizer,
+            pretrained=pretrained,
+            model_config=model_config,
+        )
+
+    if model_cfg.resume_path:
+        raise ValueError("--resume cannot be combined with --tune.")
+
+    tok = tokenizer if tokenizer is not None else build_tokenizer(model_cfg.model_name)
+    train_ds = make_dataset(train_stories, train_points, model_cfg, tokenizer=tok)
+    val_ds = make_dataset(val_stories, val_points, model_cfg, tokenizer=tok)
+
+    tuner = HyperparameterTuner(
+        train_dataset=train_ds,
+        val_dataset=val_ds,
+        base_model_cfg=model_cfg,
+        base_train_cfg=train_cfg,
+        tuning_space=tuning_space,
+        pretrained=pretrained,
+        model_config=model_config,
+    )
+    tune_res = tuner.execute_tuning(current_seed=model_cfg.seed)
+
+    # Update the TrainingConfig dataclass dynamically with the tuner's winning hyperparameters
+    best = tune_res["best_config"]
+    for key, value in best.items():
+        if hasattr(train_cfg, key):
+            setattr(train_cfg, key, value)
+
+    print(f"[*] Tuning finished | best val loss {tune_res['best_val_loss']:.4f} | config: {best}")
+    return fit(
+        train_stories=train_stories,
+        train_points=train_points,
+        val_stories=val_stories,
+        val_points=val_points,
+        model_cfg=model_cfg,
+        train_cfg=train_cfg,
+        tokenizer=tok,
+        pretrained=pretrained,
+        model_config=model_config,
+    )
+
+
+HyperparameterTuner.tune_and_fit = staticmethod(tune_and_fit)
+

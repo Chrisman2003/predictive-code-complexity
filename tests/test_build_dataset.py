@@ -1,5 +1,5 @@
 from pathlib import Path
-from src.dataloader.build_dataset import detect_paradigm
+from src.pipelines.transformer_pipeline.dataset.ingestion import detect_paradigm
 
 def test_detect_paradigm():
     """Ensure the pipeline accurately tags the programming paradigm based on path."""
