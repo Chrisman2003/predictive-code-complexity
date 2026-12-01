@@ -1,0 +1,77 @@
+from dataclasses import dataclass, asdict, field
+from typing import Optional, List, Dict, Any, Literal
+
+@dataclass
+class ModelConfig:
+    """Immutable properties fixed by the specific dataset and task."""
+    # Model Context
+    model_name: str = "microsoft/codebert-base"
+    max_length: int = 512 # Sequence length
+    num_classes: int = 7
+    scale: List[float] = field(default_factory=lambda: [1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 21.0]) # If non-regression head is used
+    
+    # Execution Context
+    seed: int = 42
+    run_dir: Optional[str] = None
+    resume_path: Optional[str] = None
+
+
+@dataclass
+class TrainingConfig:
+    """All tunable hyperparameters and execution configurations."""
+    # Structural Hyperparameters
+    strategy: Literal["fullfreeze", "partialfreeze", "unfreeze"] = "fullfreeze"
+    pooling: Literal["cls", "eos", "mean", "max", "self-attentive"] = "self-attentive"
+    activation_fn: Literal["gelu", "relu", "silu"] = "gelu"
+    optimizer_type: Literal["adamw", "adam"] = "adamw"
+    head_type: Literal["coral", "regression"] = "coral"
+    regression_loss: Literal["huber", "mse", "mae"] = "huber"
+    huber_delta: float = 1.0
+    target_transform: Literal["none", "log1p"] = "none"
+    
+    # Schedule Hyperparameters
+    batch_size: int = 16
+    epochs: int = 20
+    freeze_epochs: int = 1
+    patience: int = 8
+    warmup_ratio: float = 0.1
+    
+    # Model Capacity Hyperparameters
+    mlp_head_width: int = 256
+    backbone_lr: float = 3e-5
+    head_lr: float = 1e-3
+    llrd_factor: float = 0.9
+    unfreeze_layers_from: int = 8
+
+    # Regularization Hyperparameters
+    weight_decay: float = 0.01
+    dropout_prob: float = 0.20
+    
+    
+@dataclass
+class TuningSearchSpace:
+    """Defines parameter spaces over which hyperparameter tuning is performed."""
+    # Search Space Boundaries
+    # List instead of Literal for search spaces. Literal does not produce an iterable datastructure
+    head_lr: List[float] = field(default_factory=lambda: [3e-4, 1e-3, 3e-3])
+    backbone_lr: List[float] = field(default_factory=lambda: [1e-5, 3e-5, 5e-5])
+    weight_decay: List[float] = field(default_factory=lambda: [0.01, 0.05, 0.1])
+    dropout_prob: List[float] = field(default_factory=lambda: [0.1, 0.2, 0.3])
+    mlp_head_width: List[int] = field(default_factory=lambda: [128, 256, 512])
+    batch_size: List[int] = field(default_factory=lambda: [16, 32])
+    
+    # Tuning Execution Constraints
+    num_random_trials: int = 5
+    tune_epochs: int = 15
+    tune_patience: int = 5
+
+    def get_search_space(self) -> Dict[str, List[Any]]:
+        """Extracts strictly the hyperparameter arrays as a dictionary."""
+        return {
+            "head_lr": self.head_lr,
+            "backbone_lr": self.backbone_lr,
+            "weight_decay": self.weight_decay,
+            "dropout_prob": self.dropout_prob,
+            "mlp_head_width": self.mlp_head_width,
+            "batch_size": self.batch_size,
+        }

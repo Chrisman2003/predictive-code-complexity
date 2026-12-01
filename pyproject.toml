@@ -14,9 +14,13 @@ dependencies = [
 	"scikit-learn>=1.2",
 	"tqdm>=4.64",
 	"scipy",
-    "torch>=2.0,<3.0",
-	"transformers>=4.30,<5.0",
 	"jupyter>=1.0",
+	"pydriller>=2.10",
+	"protobuf",
+	"sentencepiece",
+    "torch>=2.0,<3.0" # GPU-Version
+    # "torch @ https://download.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp310-cp310-manylinux_2_28_x86_64.whl", # CPU-Version
+	"transformers>=4.30,<5.0",
 ]
 
 [project.optional-dependencies]

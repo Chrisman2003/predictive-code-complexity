@@ -1,0 +1,126 @@
+import torch
+import torch.nn as nn
+
+
+class CoralHead(nn.Module):
+    """
+    Implements the Consistent Rank Logits (CORAL) classification head for ordinal classification. Utilizes a single shared weight vector to produce a scalar score for each 
+    sample, which is then added to K-1 independent, monotonically decreasing bias thresholds.
+    """
+    def __init__(self, in_dim: int, num_classes: int):
+        super().__init__()
+        self.score = nn.Linear(in_dim, 1, bias=False)
+        self.bias = nn.Parameter(torch.linspace(1.0, -1.0, num_classes - 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Executes the forward pass to compute ordinal logits.
+
+        Adds the shared scalar score for each sample to the sequence of learnable threshold biases. 
+
+        Args:
+            x (torch.Tensor): The input feature tensor of shape (batch_size, in_dim).
+
+        Returns:
+            torch.Tensor: The rank-consistent logits of shape (batch_size, num_classes - 1). These are typically passed through a sigmoid activation downstream to represent 
+                cumulative probabilities.
+        """
+        return self.score(x) + self.bias  # (batch, K-1)
+
+
+class RegressionHead(nn.Module):
+    """Linear projection head producing a single continuous scalar prediction per sample."""
+    def __init__(self, in_dim):
+        super().__init__()
+        self.proj = nn.Linear(in_dim, 1)
+
+    def forward(self, x):
+        """Projects pooled sequence features to a continuous scalar prediction.
+
+        Args:
+            x: Pooled feature tensor of shape (batch_size, in_dim).
+
+        Returns:
+            Continuous prediction tensor of shape (batch_size, 1).
+        """
+        return self.proj(x)
+
+
+def transform_targets(targets, mode):
+    """Applies an optional mathematical transform to continuous regression targets.
+
+    Args:
+        targets: Tensor of raw ground-truth target values.
+        mode: Target transform mode ('none' or 'log1p').
+
+    Returns:
+        Transformed target tensor matching the input shape.
+
+    Raises:
+        ValueError: If 'log1p' is requested with negative values or the mode is unsupported.
+    """
+    if mode == "none":
+        return targets
+    if mode == "log1p":
+        if (targets < 0).any():
+            raise ValueError("log1p target transform requires non-negative targets.")
+        return torch.log1p(targets)
+    raise ValueError(f"Unsupported target_transform: {mode}")
+
+
+def invert_targets(preds, mode):
+    """Inverts the configured regression target transform back to raw point scale.
+
+    Args:
+        preds: Tensor of predicted values in transformed target space.
+        mode: Target transform mode ('none' or 'log1p').
+
+    Returns:
+        Predictions mapped back to the original target scale.
+
+    Raises:
+        ValueError: If the transform mode is unsupported.
+    """
+    if mode == "none":
+        return preds
+    if mode == "log1p":
+        return torch.expm1(preds.clamp(max=20.0))  # Cap exponent input to prevent float32 overflow
+    raise ValueError(f"Unsupported target_transform: {mode}")
+
+
+def build_mlp_head(in_dim, width, activation_fn, dropout_prob, num_classes, head_type="coral"):
+    """Constructs the MLP projection and configured prediction output head.
+
+    Builds a sequential network consisting of a linear projection, layer normalization, configurable activation, dropout regularization, and either a rank-consistent CORAL
+    classification layer or a continuous linear regression layer.
+
+    Args:
+        in_dim: Dimensionality of the pooled sequence embedding.
+        width: Hidden width of the intermediate MLP projection layer.
+        activation_fn: Name of the activation function ('relu', 'gelu', or 'silu').
+        dropout_prob: Dropout probability applied before the final output layer.
+        num_classes: Total number of discrete ordinal classes (used when head_type='coral').
+        head_type: Output head variant ('coral' or 'regression'). Defaults to 'coral'.
+
+    Returns:
+        A sequential PyTorch module mapping pooled embeddings to head outputs.
+
+    Raises:
+        ValueError: If `head_type` is not supported.
+    """
+    activations = {"relu": nn.ReLU(), "gelu": nn.GELU(), "silu": nn.SiLU()}
+    mapped_activation_fn = activations[activation_fn]
+
+    if head_type == "coral":
+        output_layer = CoralHead(width, num_classes)
+    elif head_type == "regression":
+        output_layer = RegressionHead(width)
+    else:
+        raise ValueError(f"Unsupported head_type: {head_type}")
+
+    return nn.Sequential(
+        nn.Linear(in_dim, width),
+        nn.LayerNorm(width),
+        mapped_activation_fn, # Lower Case version of parsed Activation Function name
+        nn.Dropout(dropout_prob),
+        output_layer,
+    )
