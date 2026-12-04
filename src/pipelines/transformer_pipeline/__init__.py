@@ -37,13 +37,15 @@ from src.pipelines.transformer_pipeline.training import (
     tune_and_fit,
     write_run_config,
 )
+from src.pipelines.transformer_pipeline.config import DistributedConfig
 from src.pipelines.transformer_pipeline.models import RegressionHead, transform_targets, invert_targets
-from src.pipelines.transformer_pipeline.training import RegressionLoss, build_loss_fn
+from src.pipelines.transformer_pipeline.training import RegressionLoss, build_loss_fn, DistributedContext, setup_distributed, cleanup_distributed, wrap_model, unwrap_model, get_full_model_state_dict
 
 __all__ = [
     "ModelConfig",
     "TrainingConfig",
     "TuningSearchSpace",
+    "DistributedConfig",
     "StoryPointDataset",
     "OrdinalDataCollator",
     "build_tokenizer",
@@ -70,6 +72,12 @@ __all__ = [
     "write_run_config",
     "fit",
     "tune_and_fit",
+    "DistributedContext",
+    "setup_distributed",
+    "cleanup_distributed",
+    "wrap_model",
+    "unwrap_model",
+    "get_full_model_state_dict",
     "TransformerPredictor",
     "predict_logits",
     "predict",

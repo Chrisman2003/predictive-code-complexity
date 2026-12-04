@@ -3,6 +3,7 @@ import torch.nn as nn
 from transformers import AutoModel, AutoConfig, PretrainedConfig
 from typing import List, Dict, Any, Optional
 from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig
+from src.pipelines.transformer_pipeline.models.adapters import is_adapter_strategy, is_adapter_param, load_pretrained_backbone, add_lora_adapters
 from src.pipelines.transformer_pipeline.models.heads import build_mlp_head
 from src.pipelines.transformer_pipeline.models.pooling import SequencePooler
 
@@ -21,7 +22,7 @@ GENERATIVE_MODEL_TYPES = {
 class TransformerArchitecture(nn.Module):
     """
     Transformer backbone with Pooling and Ordinal Head.
-    Supports Partial Freezing and Layer-wise LR Decay.
+    Supports Partial Freezing, LoRA / QLoRA adapters and Layer-wise LR Decay.
     """
     def __init__(
         self, 
@@ -50,9 +51,11 @@ class TransformerArchitecture(nn.Module):
         self.target_transform = train_cfg.target_transform
 
         if pretrained and config is None:
-            self.backbone = AutoModel.from_pretrained(self.model_name, config=self.config)
-        else:  # random init: used when restoring a checkpoint and in offline tests
+            self.backbone = load_pretrained_backbone(self.model_name, self.config, self.strategy)
+        else:  # random init: used when restoring a full checkpoint and in offline tests
             self.backbone = AutoModel.from_config(self.config)
+        if self.uses_adapters:
+            self.backbone = add_lora_adapters(self.backbone, train_cfg)
 
         d_model = self.config.hidden_size
         self.pooler = SequencePooler(self.pooling, d_model)
@@ -66,6 +69,27 @@ class TransformerArchitecture(nn.Module):
         )
 
     # ------------------------------------------------------------------ config
+    @property
+    def uses_adapters(self):
+        """True when the backbone stays frozen and only LoRA / QLoRA adapters are trained."""
+        return is_adapter_strategy(self.strategy)
+
+    def trim_state_dict(self, state_dict):
+        """Reduces a full state dictionary to the weights that must be saved for this model.
+
+        Adapter runs keep only the LoRA adapters, pooler and head, because the frozen backbone is
+        reloaded from Hugging Face when the checkpoint is restored. Other runs keep everything.
+
+        Args:
+            state_dict (Dict[str, torch.Tensor]): Full model state dictionary.
+
+        Returns:
+            Dict[str, torch.Tensor]: The state dictionary to serialize.
+        """
+        if not self.uses_adapters:
+            return state_dict
+        return {k: v for k, v in state_dict.items() if is_adapter_param(k) or k.startswith(("pooler.", "head."))}
+
     def get_init_config(self) -> Dict[str, Any]:
         """Retrieves the architectural configuration required to reconstruct the model.
 
@@ -128,10 +152,23 @@ class TransformerArchitecture(nn.Module):
             "extend TransformerArchitecture._get_blocks()."
         )
 
-    def _assert_param_coverage(self, groups: List[Dict[str, Any]]) -> None:
-        """Validates that every model parameter is assigned to exactly one optimizer group.
+    def _is_optimizable(self, name):
+        """Checks whether a parameter can ever be trained under the active strategy.
 
-        Prevents silent optimization bugs by ensuring no parameters are accidentally dropped from training and no parameters are updated multiple times per 
+        Adapter strategies never train the original backbone weights, so only adapters, pooler and head qualify.
+
+        Args:
+            name (str): Fully qualified parameter name.
+
+        Returns:
+            bool: True if the parameter belongs in an optimizer group.
+        """
+        return not self.uses_adapters or is_adapter_param(name) or not name.startswith("backbone.")
+
+    def _assert_param_coverage(self, groups: List[Dict[str, Any]]) -> None:
+        """Validates that every optimizable model parameter is assigned to exactly one optimizer group.
+
+        Prevents silent optimization bugs by ensuring no parameters are accidentally dropped from training and no parameters are updated multiple times per
         step due to overlapping group definitions.
 
         Args:
@@ -144,21 +181,29 @@ class TransformerArchitecture(nn.Module):
         grouped = [id(p) for g in groups for p in g["params"]] # Flatten the list of parameter IDs from all groups
         if len(grouped) != len(set(grouped)): # Check for Duplicates
             raise RuntimeError("A parameter appears in more than one optimizer group.")
-        missing = {id(p) for p in self.parameters()} - set(grouped) # Output missing parameters
+        missing = {id(p) for n, p in self.named_parameters() if self._is_optimizable(n)} - set(grouped) # Output missing parameters
         if missing:
             raise RuntimeError(f"{len(missing)} model parameters are in no optimizer group.")
 
-    def freeze_backbone(self):
+    def freeze_backbone(self, frozen=False):
         """Adjusts parameter gradient tracking based on the active freezing strategy.
 
         Dynamically modifies the `requires_grad` attribute of the model's parameters, based on the strategy:
         - 'fullfreeze': Locks the entire transformer backbone; only the head trains.
         - 'partialfreeze': Locks embeddings and the bottom N transformer layers (defined by `unfreeze_layers_from`), leaving upper layers and the head trainable.
         - 'unfreeze': Opens the entire network for end-to-end training.
+        - 'lora' / 'qlora': Locks the original backbone weights; only the injected LoRA adapters and the head train.
+
+        Args:
+            frozen (bool, optional): Locks the whole backbone (adapters included) regardless of strategy, so only
+                pooler and head train. Used for the initial head-only warmup epochs. Defaults to False.
         """
-        if self.strategy == "fullfreeze":
+        if frozen or self.strategy == "fullfreeze":
             for param in self.backbone.parameters():
                 param.requires_grad = False
+        elif self.uses_adapters:
+            for name, param in self.backbone.named_parameters():
+                param.requires_grad = is_adapter_param(name)
         elif self.strategy == "partialfreeze":
             blocks = self._get_blocks() # Get the transformer blocks
             block_ids = {id(p) for blk in blocks for p in blk.parameters()} # Collect parameter IDs of all blocks
@@ -170,16 +215,17 @@ class TransformerArchitecture(nn.Module):
             for idx, blk in enumerate(blocks):
                 for p in blk.parameters():
                     p.requires_grad = idx >= self.unfreeze_layers_from # Freeze bottom layers, unfreeze top layers
-        if self.strategy == "unfreeze":
+        elif self.strategy == "unfreeze":
             for param in self.backbone.parameters():
                 param.requires_grad = True
 
     def build_llrd_param_groups(self) -> List[Dict[str, Any]]:
         """Constructs optimizer parameter groups implementing Layer-wise Learning Rate Decay.
 
-        Distributes all model parameters into specific groups to apply a decaying learning rate multiplier across the depth of the network. 
+        Distributes all model parameters into specific groups to apply a decaying learning rate multiplier across the depth of the network.
         Disables weight decay for specific parameters: 1-D tensors (biases and LayerNorm weights).
-        Every model parameter lands in exactly one group:
+        Under LoRA / QLoRA only the adapters represent the backbone, so they inherit the per-block rates below.
+        Every optimizable model parameter lands in exactly one group:
           embeddings            -> backbone_lr * llrd_factor ^ n_blocks             (lowest rate)
           transformer block_{i} -> backbone_lr * llrd_factor ^ (n_blocks - 1 - i)   (end block = backbone_lr)
           backbone_end          -> backbone_lr  (final norm, pooler, ...)
@@ -207,9 +253,12 @@ class TransformerArchitecture(nn.Module):
             if no_decay:
                 groups.append({"name": f"{name}/no_decay", "params": no_decay, "lr": lr, "weight_decay": 0.0})
 
+        def optimizable(module):
+            return [p for n, p in module.named_parameters() if not self.uses_adapters or is_adapter_param(n)]
+
         embed, other = [], [] # Separate embedding parameters from other backbone parameters
         for name, p in self.backbone.named_parameters():
-            if id(p) in block_ids:
+            if id(p) in block_ids or (self.uses_adapters and not is_adapter_param(name)):
                 continue
             (embed if self._is_embedding_param(name) else other).append(p)
             # Embedding Units include:
@@ -220,7 +269,7 @@ class TransformerArchitecture(nn.Module):
 
         add("embeddings", embed, self.backbone_lr * (self.llrd_factor ** (length))) # Add embedding parameters with the lowest learning rate
         for idx in reversed(range(length)): # Add transformer blocks in reverse order (top layers first) with decayed learning rates
-            add(f"block_{idx}", blocks[idx].parameters(), self.backbone_lr * (self.llrd_factor ** (length - 1 - idx)))
+            add(f"block_{idx}", optimizable(blocks[idx]), self.backbone_lr * (self.llrd_factor ** (length - 1 - idx)))
         add("backbone_end", other, self.backbone_lr) # Add the end-layer backbone parameters with base learning rate --> includes pooling
 
         # Combine MLP head parameters with the sequence pooler parameters
@@ -246,6 +295,7 @@ class TransformerArchitecture(nn.Module):
         """
         outputs = self.backbone(input_ids=input_ids, attention_mask=attention_mask) # Calls forward pass on the backbone model
         hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0] # Extracts model's last hidden states
+        hidden = hidden.float() # QLoRA backbones emit bf16/fp16; pooler and head run in fp32
         return self.pooler(hidden, attention_mask) # Applies pooling to obtain 1 vector representation per sequence
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:

@@ -4,6 +4,7 @@ from typing import Optional, Tuple
 import torch
 from transformers import PretrainedConfig
 from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig
+from src.pipelines.transformer_pipeline.models.adapters import is_adapter_strategy
 from src.pipelines.transformer_pipeline.models.architecture import TransformerArchitecture
 
 
@@ -15,6 +16,7 @@ def save_weights(
     save_path: str,
     model_cfg: ModelConfig,
     train_cfg: TrainingConfig,
+    state_dict=None,
 ) -> None:
     """Serializes the trained model weights and architectural configuration to disk.
 
@@ -22,6 +24,8 @@ def save_weights(
     initialization configs, base Hugging Face identifier, sorted ordinal point scaling array,
     and maximum sequence length constraints. This ensures the complete neural network and text
     pipeline can be reconstructed for inference without relying on external configuration files.
+    LoRA / QLoRA runs store only adapters, pooler and head; the frozen backbone is reloaded from
+    Hugging Face on restore.
 
     Args:
         model (TransformerArchitecture): Trained model instance whose weights will be serialized.
@@ -29,16 +33,18 @@ def save_weights(
             (e.g., 'binaries/story_point_model.pt').
         model_cfg (ModelConfig): Model configuration dataclass used during training.
         train_cfg (TrainingConfig): Training hyperparameter configuration dataclass used during training.
+        state_dict: Optional pre-gathered CPU state dictionary (used for distributed FSDP2/DDP saves).
 
     Raises:
-        ValueError: If `model` is None, indicating there are no weights to save.
+        ValueError: If `model` is None and no `state_dict` is supplied.
     """
-    if model is None:
+    if model is None and state_dict is None:
         raise ValueError("No model trained to save.")
     os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
+    weights = state_dict if state_dict is not None else model.trim_state_dict(model.state_dict())
     checkpoint = {
         "version": CHECKPOINT_VERSION,
-        "model_state_dict": model.state_dict(),
+        "model_state_dict": weights,
         "model_cfg": asdict(model_cfg),
         "train_cfg": asdict(train_cfg),
         "model_name": model_cfg.model_name,
@@ -59,7 +65,8 @@ def load_weights(
     Reads the specified PyTorch checkpoint and validates its version to ensure compatibility with
     the current True CORAL codebase. Reconstructs the `ModelConfig`, `TrainingConfig`, and
     `TransformerArchitecture`, loads the parameter state dictionary, moves the model to `device`,
-    and puts it in evaluation mode.
+    and puts it in evaluation mode. Adapter checkpoints (LoRA / QLoRA) first reload the pretrained
+    (and for QLoRA re-quantized) backbone, then apply the saved adapters and head on top.
 
     Args:
         load_path (str): File path to the saved PyTorch checkpoint.
@@ -103,13 +110,16 @@ def load_weights(
     loaded_model_cfg = ModelConfig(**saved_model_cfg_dict)
     loaded_train_cfg = TrainingConfig(**saved_train_cfg_dict)
 
+    adapters = is_adapter_strategy(loaded_train_cfg.strategy) # Adapter checkpoints lack the backbone weights
     model = TransformerArchitecture(
         model_cfg=loaded_model_cfg,
         train_cfg=loaded_train_cfg,
-        pretrained=False,
+        pretrained=adapters,
         config=model_config,
     )
-    model.load_state_dict(checkpoint["model_state_dict"])
+    result = model.load_state_dict(checkpoint["model_state_dict"], strict=not adapters)
+    if result.unexpected_keys: # Non-strict adapter loads must still match every saved weight
+        raise ValueError(f"{load_path} holds {len(result.unexpected_keys)} weights this model does not have, e.g. {result.unexpected_keys[0]}")
     model.to(device)
     model.eval()
     print(f"[+] Model weights loaded successfully from {load_path}")

@@ -16,7 +16,8 @@ from src.pipelines.transformer_pipeline.dataset.dataset import build_tokenizer, 
 from src.pipelines.transformer_pipeline.models.architecture import TransformerArchitecture
 from src.pipelines.transformer_pipeline.models.heads import transform_targets, invert_targets
 from src.pipelines.transformer_pipeline.training.losses import build_loss_fn
-from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig
+from src.pipelines.transformer_pipeline.training.distributed import DistributedContext, setup_distributed, barrier, all_reduce_sum, gather_tensor, broadcast_object, wrap_model, unwrap_model, build_distributed_samplers, get_full_model_state_dict, get_full_state_dicts, load_full_model_state_dict, load_full_checkpoint
+from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, DistributedConfig
 
 
 def default_run_dir(model_name: str, seed: int) -> str:
@@ -45,6 +46,7 @@ def write_run_config(
     model_cfg: ModelConfig,
     train_cfg: TrainingConfig,
     metrics: Dict[str, Any],
+    dist_cfg=None,
 ) -> None:
     """Serializes the complete training configuration and final metrics to a JSON file.
 
@@ -58,15 +60,18 @@ def write_run_config(
         model_cfg (ModelConfig): Model and execution configuration dataclass.
         train_cfg (TrainingConfig): Training hyperparameters dataclass.
         metrics (Dict[str, Any]): Best-epoch validation metrics dictionary.
+        dist_cfg: Optional distributed training configuration dataclass.
     """
     os.makedirs(run_dir, exist_ok=True)
+    base_model = unwrap_model(model)
     record = {
         "model_name": model_cfg.model_name,
-        "head_type": model.head_type,
-        "pooling": model.pooling,
+        "head_type": base_model.head_type,
+        "pooling": base_model.pooling,
         "max_length": model_cfg.max_length,
         "scale": sorted(model_cfg.scale),
         "hyperparameters": {**asdict(model_cfg), **asdict(train_cfg)},
+        "distributed": asdict(dist_cfg) if dist_cfg is not None else asdict(DistributedConfig()),
         "metrics": metrics,
     }
     with open(os.path.join(run_dir, "run_config.json"), "w", encoding="utf-8") as f:
@@ -135,13 +140,15 @@ class TransformerTrainer:
         model_cfg: ModelConfig,
         train_cfg: TrainingConfig,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
+        dist_ctx=None,
     ):
-        self.model = model.to(device)
+        self.dist_ctx = dist_ctx if dist_ctx is not None else DistributedContext(device=device)
+        self.device = self.dist_ctx.device
+        self.model = model if self.dist_ctx.is_distributed else model.to(self.device)
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.optimizer = optimizer
         self.checkpoint_dir = model_cfg.run_dir  # Mapped from ModelConfig
-        self.device = device        
         # Hyperparameters mapped from TrainingConfig
         self.epochs = train_cfg.epochs
         self.head_type = train_cfg.head_type
@@ -151,8 +158,9 @@ class TransformerTrainer:
         self.warmup_ratio = train_cfg.warmup_ratio
         self.freeze_epochs = train_cfg.freeze_epochs
 
-        if self.checkpoint_dir:
+        if self.checkpoint_dir and self.dist_ctx.is_main:
             os.makedirs(self.checkpoint_dir, exist_ok=True)
+        barrier(self.dist_ctx)
 
         # For reporting MAE in story points, not ranks
         self.scale = list(getattr(val_loader.dataset, "scale", []) or [])
@@ -297,16 +305,21 @@ class TransformerTrainer:
                 all_preds.append(pred_pts.cpu())
                 count += bs
 
-            pred = torch.cat(all_preds).float()
+            total_loss = all_reduce_sum(loss_sum, self.dist_ctx)
+            total_ae_pts = all_reduce_sum(ae_pts, self.dist_ctx)
+            total_count = all_reduce_sum(count, self.dist_ctx)
+            local_pred = torch.cat(all_preds).float() if all_preds else torch.empty(0)
+            pred = gather_tensor(local_pred, self.dist_ctx)
             return {
-                "loss": loss_sum / count,
-                "mae_points": ae_pts / count,
+                "loss": total_loss / max(1.0, total_count),
+                "mae_points": total_ae_pts / max(1.0, total_count),
                 "mae_rank": float("nan"),
                 "pred_rank_std": float("nan"),
-                "pred_pts_std": pred.std().item() if count > 1 else 0.0,
+                "pred_pts_std": pred.std().item() if pred.numel() > 1 else 0.0,
             }
 
         scale_t = torch.tensor(self.scale, device=self.device) if self.scale else None
+        scale_cpu = torch.tensor(self.scale) if self.scale else None
 
         loss_sum, ae_rank, ae_pts, count = 0.0, 0.0, 0.0, 0 # Accumulate data over running loop
         all_ranks = []
@@ -329,19 +342,24 @@ class TransformerTrainer:
             all_ranks.append(pred_ranks.cpu())
             count += bs
 
-        pred = torch.cat(all_ranks).float() # Vector of predictions, by batch
+        total_loss = all_reduce_sum(loss_sum, self.dist_ctx)
+        total_ae_rank = all_reduce_sum(ae_rank, self.dist_ctx)
+        total_ae_pts = all_reduce_sum(ae_pts, self.dist_ctx)
+        total_count = all_reduce_sum(count, self.dist_ctx)
+        local_pred = torch.cat(all_ranks).float() if all_ranks else torch.empty(0)
+        pred = gather_tensor(local_pred, self.dist_ctx) # Global vector of predictions across ranks
         # Map predictions to real points for business variance tracking
         pred_pts_std = float("nan")
-        if scale_t is not None and count > 1:
+        if scale_cpu is not None and pred.numel() > 1:
             # .long() converts the floats back to integer indices for the lookup
-            pred_pts = scale_t[pred.long()]
+            pred_pts = scale_cpu[pred.long()]
             pred_pts_std = pred_pts.std().item()
 
         return {
-            "loss": loss_sum / count,
-            "mae_points": ae_pts / count if scale_t is not None else float("nan"),
-            "mae_rank": ae_rank / count,
-            "pred_rank_std": pred.std().item() if count > 1 else 0.0,
+            "loss": total_loss / max(1.0, total_count),
+            "mae_points": total_ae_pts / max(1.0, total_count) if scale_t is not None else float("nan"),
+            "mae_rank": total_ae_rank / max(1.0, total_count),
+            "pred_rank_std": pred.std().item() if pred.numel() > 1 else 0.0,
             "pred_pts_std": pred_pts_std
         }
 
@@ -357,27 +375,28 @@ class TransformerTrainer:
         Returns:
             int: The 0-based epoch index at which training should resume, or 0 if no checkpoint exists at the given path.
         """
-        if not os.path.exists(checkpoint_path):
-            print(f"[!] Checkpoint not found at {checkpoint_path}")
+        meta = load_full_checkpoint(self.model, self.optimizer, checkpoint_path, self.dist_ctx)
+        if meta is None:
+            if self.dist_ctx.is_main:
+                print(f"[!] Checkpoint not found at {checkpoint_path}")
             return 0
 
-        print(f"[*] Resuming training from {checkpoint_path}...")
-        checkpoint = torch.load(checkpoint_path, map_location=self.device)
+        if self.dist_ctx.is_main:
+            print(f"[*] Resuming training from {checkpoint_path}...")
 
-        self.model.load_state_dict(checkpoint["model_state_dict"])
-        self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         for group in self.optimizer.param_groups:
             group.setdefault("initial_lr", group["lr"])
-        self.current_step = checkpoint["current_step"]
-        self.best_val_loss = checkpoint["best_val_loss"]
-        self.best_val_mae_points = checkpoint.get("best_val_mae_points", float("inf"))
-        self.best_val_mae_rank = checkpoint.get("best_val_mae_rank", float("inf"))
-        self.best_epoch = checkpoint.get("best_epoch", -1)
+        self.current_step = meta["current_step"]
+        self.best_val_loss = meta["best_val_loss"]
+        self.best_val_mae_points = meta.get("best_val_mae_points", float("inf"))
+        self.best_val_mae_rank = meta.get("best_val_mae_rank", float("inf"))
+        self.best_epoch = meta.get("best_epoch", -1)
         self.early_stopping.best_loss = self.best_val_loss
-        self.early_stopping.counter = checkpoint.get("early_stopping_counter", 0)
+        self.early_stopping.counter = meta.get("early_stopping_counter", 0)
 
-        resumed_epoch = checkpoint["epoch"] + 1
-        print(f"[+] Successfully restored. Resuming at epoch {resumed_epoch}.")
+        resumed_epoch = meta["epoch"] + 1
+        if self.dist_ctx.is_main:
+            print(f"[+] Successfully restored. Resuming at epoch {resumed_epoch}.")
         return resumed_epoch
 
     def _save_latest(self, epoch: int, val: Dict[str, float]) -> None:
@@ -389,21 +408,24 @@ class TransformerTrainer:
             epoch (int): The 0-based index of the epoch that just completed.
             val (Dict[str, float]): Validation metric dictionary from the completed epoch.
         """
-        get_cfg = getattr(self.model, "get_init_config", None)
-        checkpoint = {
-            "epoch": epoch,
-            "model_state_dict": self.model.state_dict(),
-            "optimizer_state_dict": self.optimizer.state_dict(),
-            "current_step": self.current_step,
-            "val_loss": val["loss"],
-            "best_val_loss": self.best_val_loss,
-            "best_val_mae_points": self.best_val_mae_points,
-            "best_val_mae_rank": self.best_val_mae_rank,
-            "best_epoch": self.best_epoch,
-            "early_stopping_counter": self.early_stopping.counter,
-            "model_config": get_cfg() if get_cfg else None,
-        }
-        torch.save(checkpoint, os.path.join(self.checkpoint_dir, "checkpoint_latest.pt"))
+        model_sd, optim_sd = get_full_state_dicts(self.model, self.optimizer, self.dist_ctx)
+        if self.dist_ctx.is_main:
+            get_cfg = getattr(unwrap_model(self.model), "get_init_config", None)
+            checkpoint = {
+                "epoch": epoch,
+                "model_state_dict": model_sd,
+                "optimizer_state_dict": optim_sd,
+                "current_step": self.current_step,
+                "val_loss": val["loss"],
+                "best_val_loss": self.best_val_loss,
+                "best_val_mae_points": self.best_val_mae_points,
+                "best_val_mae_rank": self.best_val_mae_rank,
+                "best_epoch": self.best_epoch,
+                "early_stopping_counter": self.early_stopping.counter,
+                "model_config": get_cfg() if get_cfg else None,
+            }
+            torch.save(checkpoint, os.path.join(self.checkpoint_dir, "checkpoint_latest.pt"))
+        barrier(self.dist_ctx)
 
     # ----------------------------------------------------------------- train
     def train(self, resume_path: Optional[str] = None) -> Dict[str, Any]:
@@ -430,20 +452,26 @@ class TransformerTrainer:
             start_epoch = self.resume_from_checkpoint(resume_path)
 
         for epoch in range(start_epoch, self.epochs):
+            if hasattr(self.train_loader.sampler, "set_epoch"):
+                self.train_loader.sampler.set_epoch(epoch)
+
             # Two-phase protocol, derived from the epoch number every epoch so that
             # a resumed run always gets the right freeze state.
             frozen = self._is_frozen_epoch(epoch) # Checks whether in frozen state
-            self.model.freeze_backbone()
+            base_model = unwrap_model(self.model)
+            base_model.freeze_backbone(frozen=frozen)
             self.model.train()
             if frozen:
-                self.model.backbone.eval()  # Only Transformer head is trained
+                base_model.backbone.eval()  # Only Transformer head is trained
 
             train_loss = 0.0
+            local_samples = 0
             progress_bar = tqdm(
                 self.train_loader,
                 desc=f"Epoch {epoch + 1}/{self.epochs}" + (" [frozen]" if frozen else ""),
                 leave=True,
                 unit="batch",
+                disable=not self.dist_ctx.is_main,
             )
 
             for batch in progress_bar:
@@ -462,7 +490,9 @@ class TransformerTrainer:
                 self.current_step += 1
 
                 batch_loss = loss.item()
-                train_loss += batch_loss * input_ids.size(0)
+                bs = input_ids.size(0)
+                train_loss += batch_loss * bs
+                local_samples += bs
 
                 lrs = self._lr_summary()
                 progress_bar.set_postfix({
@@ -471,40 +501,47 @@ class TransformerTrainer:
                     "lr_bb": f"{lrs['lr_bb']:.2e}",
                 })
 
-            train_loss /= len(self.train_loader.dataset)
+            train_loss = all_reduce_sum(train_loss, self.dist_ctx) / max(1.0, all_reduce_sum(local_samples, self.dist_ctx))
             val = self.evaluate(self.val_loader)
-            if self.head_type == "coral":
-                tqdm.write(
-                    f"    └─ [Summary] Train Loss: {train_loss:.4f} | Val Loss: {val['loss']:.4f}\n"
-                    f"    └─ [Points]  Val MAE: {val['mae_points']:.4f} | Pred std dev: {val['pred_pts_std']:.3f}\n"
-                    f"    └─ [Rank]    Val MAE: {val['mae_rank']:.4f} | Pred std dev: {val['pred_rank_std']:.3f}"
-                )
-            else:
-                tqdm.write(
-                    f"    └─ [Summary] Train Loss: {train_loss:.4f} | Val Loss: {val['loss']:.4f}\n"
-                    f"    └─ [Points]  Val MAE: {val['mae_points']:.4f} | Pred std dev: {val['pred_pts_std']:.3f}"
-                )
+            if self.dist_ctx.is_main:
+                if self.head_type == "coral":
+                    tqdm.write(
+                        f"    └─ [Summary] Train Loss: {train_loss:.4f} | Val Loss: {val['loss']:.4f}\n"
+                        f"    └─ [Points]  Val MAE: {val['mae_points']:.4f} | Pred std dev: {val['pred_pts_std']:.3f}\n"
+                        f"    └─ [Rank]    Val MAE: {val['mae_rank']:.4f} | Pred std dev: {val['pred_rank_std']:.3f}"
+                    )
+                else:
+                    tqdm.write(
+                        f"    └─ [Summary] Train Loss: {train_loss:.4f} | Val Loss: {val['loss']:.4f}\n"
+                        f"    └─ [Points]  Val MAE: {val['mae_points']:.4f} | Pred std dev: {val['pred_pts_std']:.3f}"
+                    )
         
             if val["loss"] < self.best_val_loss:
                 self.best_val_loss = val["loss"]
                 self.best_val_mae_points = val["mae_points"]
                 self.best_val_mae_rank = val["mae_rank"]
                 self.best_epoch = epoch
-                torch.save(self.model.state_dict(), os.path.join(self.checkpoint_dir, "best_model.pt"))
-                tqdm.write("    └─ [*] New best model saved!")
+                best_sd = get_full_model_state_dict(self.model, self.dist_ctx)
+                if self.dist_ctx.is_main:
+                    torch.save(best_sd, os.path.join(self.checkpoint_dir, "best_model.pt"))
+                    tqdm.write("    └─ [*] New best model saved!")
+                barrier(self.dist_ctx)
 
             stop = self.early_stopping.check(val["loss"])
             self._save_latest(epoch, val)  # after early_stopping.check so the counter is current
 
             if stop:
-                print(f"Early stopping triggered at Epoch {epoch + 1}")
+                if self.dist_ctx.is_main:
+                    print(f"Early stopping triggered at Epoch {epoch + 1}")
                 break
 
         # Ship the BEST epoch, not the last one.
         best_path = os.path.join(self.checkpoint_dir, "best_model.pt")
-        if os.path.exists(best_path):
-            self.model.load_state_dict(torch.load(best_path, map_location=self.device))
-            print(f"[+] Restored best weights (epoch {self.best_epoch + 1}) from {best_path}")
+        best_exists = broadcast_object(os.path.exists(best_path), self.dist_ctx, src=0)
+        if best_exists:
+            load_full_model_state_dict(self.model, best_path, self.dist_ctx)
+            if self.dist_ctx.is_main:
+                print(f"[+] Restored best weights (epoch {self.best_epoch + 1}) from {best_path}")
 
         return {
             "best_val_loss": self.best_val_loss,
@@ -538,6 +575,8 @@ class TransformerTrainer:
         val_ds,
         pretrained: bool = True,
         model_config: Optional[PretrainedConfig] = None,
+        dist_cfg=None,
+        dist_ctx=None,
     ) -> Tuple[TransformerArchitecture, Dict[str, Any]]:
         """Orchestrates the complete initialization and execution of the training pipeline.
 
@@ -552,26 +591,41 @@ class TransformerTrainer:
                 - The fully trained model architecture with the best-performing weights loaded.
                 - A dictionary of validation metrics from the best epoch.
         """
+        active_dist_cfg = dist_cfg if dist_cfg is not None else DistributedConfig()
+        active_ctx = dist_ctx if dist_ctx is not None else setup_distributed(active_dist_cfg)
+
         TransformerTrainer.set_seed(model_cfg.seed)
-        model_cfg.run_dir = model_cfg.run_dir or default_run_dir(model_cfg.model_name, model_cfg.seed)
+        run_dir = model_cfg.run_dir or default_run_dir(model_cfg.model_name, model_cfg.seed)
+        model_cfg.run_dir = broadcast_object(run_dir, active_ctx, src=0)  # Sync timestamped dir across ranks
 
         collate = OrdinalDataCollator(tokenizer=train_ds.tokenizer) # Reproducibility
         generator = torch.Generator() # Random Number Generator
         generator.manual_seed(model_cfg.seed) # Generator Parametrized with seed
-        pin = torch.cuda.is_available() # Automatic Device Detection for NVIDIA-CUDA Cluster
-        
+        pin = active_ctx.device.startswith("cuda") # Automatic Device Detection for NVIDIA-CUDA Cluster
+
+        train_sampler, val_sampler = build_distributed_samplers(train_ds, val_ds, active_ctx, model_cfg.seed)
         train_loader = DataLoader( # Shuffling only for training
-            train_ds, batch_size=train_cfg.batch_size, shuffle=True,
-            collate_fn=collate, generator=generator, pin_memory=pin,
+            train_ds,
+            batch_size=train_cfg.batch_size,
+            shuffle=(train_sampler is None),
+            sampler=train_sampler,
+            collate_fn=collate,
+            generator=generator,
+            pin_memory=pin,
         )
         val_loader = DataLoader(
-            val_ds, batch_size=train_cfg.batch_size, shuffle=False,
-            collate_fn=collate, pin_memory=pin,
+            val_ds,
+            batch_size=train_cfg.batch_size,
+            shuffle=False,
+            sampler=val_sampler,
+            collate_fn=collate,
+            pin_memory=pin,
         )
 
         model = TransformerArchitecture(model_cfg, train_cfg, pretrained, model_config)
-        
-        param_groups = model.build_llrd_param_groups()
+        model = wrap_model(model, active_ctx, active_dist_cfg)  # Wrap before optimizer so FSDP2 shards params first
+
+        param_groups = unwrap_model(model).build_llrd_param_groups()
         opt_type = train_cfg.optimizer_type.lower()
         if opt_type == "adamw":
             optimizer = torch.optim.AdamW(param_groups)
@@ -587,6 +641,8 @@ class TransformerTrainer:
             optimizer=optimizer,
             model_cfg=model_cfg,
             train_cfg=train_cfg,
+            device=active_ctx.device,
+            dist_ctx=active_ctx,
         )
 
         metrics = trainer.train(resume_path=model_cfg.resume_path)
@@ -603,6 +659,8 @@ def fit(
     tokenizer: Optional[PreTrainedTokenizerBase] = None,
     pretrained: bool = True,
     model_config: Optional[PretrainedConfig] = None,
+    dist_cfg=None,
+    dist_ctx=None,
 ) -> Tuple[TransformerArchitecture, Dict[str, Any]]:
     """Executes the direct training process with explicit manual hyperparameters.
 
@@ -622,15 +680,21 @@ def fit(
             Built from `model_cfg.model_name` when omitted.
         pretrained (bool, optional): Whether to load pretrained backbone weights. Defaults to True.
         model_config (Optional[PretrainedConfig], optional): Optional backbone config override.
+        dist_cfg: Optional DistributedConfig for DDP or FSDP2 execution.
+        dist_ctx: Optional pre-initialized DistributedContext.
 
     Returns:
         Tuple[TransformerArchitecture, Dict[str, Any]]: Trained model in eval mode and best-epoch
             validation metrics including `run_dir`.
     """
+    active_dist_cfg = dist_cfg if dist_cfg is not None else DistributedConfig()
+    active_ctx = dist_ctx if dist_ctx is not None else setup_distributed(active_dist_cfg)
+
     tok = tokenizer if tokenizer is not None else build_tokenizer(model_cfg.model_name)
     train_ds = make_dataset(train_stories, train_points, model_cfg, tokenizer=tok)
     val_ds = make_dataset(val_stories, val_points, model_cfg, tokenizer=tok)
-    model_cfg.run_dir = model_cfg.run_dir or default_run_dir(model_cfg.model_name, model_cfg.seed)
+    run_dir = model_cfg.run_dir or default_run_dir(model_cfg.model_name, model_cfg.seed)
+    model_cfg.run_dir = broadcast_object(run_dir, active_ctx, src=0)
 
     model, metrics = TransformerTrainer.run_training(
         model_cfg=model_cfg,
@@ -639,17 +703,21 @@ def fit(
         val_ds=val_ds,
         pretrained=pretrained,
         model_config=model_config,
+        dist_cfg=active_dist_cfg,
+        dist_ctx=active_ctx,
     )
     model.eval()
     metrics["run_dir"] = model_cfg.run_dir
 
-    write_run_config(
-        run_dir=model_cfg.run_dir,
-        model=model,
-        model_cfg=model_cfg,
-        train_cfg=train_cfg,
-        metrics=metrics,
-    )
+    if active_ctx.is_main:
+        write_run_config(
+            run_dir=model_cfg.run_dir,
+            model=model,
+            model_cfg=model_cfg,
+            train_cfg=train_cfg,
+            metrics=metrics,
+            dist_cfg=active_dist_cfg,
+        )
     return model, metrics
 
 

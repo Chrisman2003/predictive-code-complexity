@@ -25,6 +25,8 @@ class HyperparameterTuner:
         tuning_space: TuningSearchSpace,
         pretrained: bool = True,
         model_config: Optional[PretrainedConfig] = None,
+        dist_cfg=None,
+        dist_ctx=None,
     ):
         self.train_dataset = train_dataset
         self.val_dataset = val_dataset
@@ -33,6 +35,8 @@ class HyperparameterTuner:
         self.tuning_space = tuning_space # Injected Search Space
         self.pretrained = pretrained
         self.model_config = model_config
+        self.dist_cfg = dist_cfg
+        self.dist_ctx = dist_ctx
 
     def sample_random_config(self, space: Dict[str, List[Any]]) -> Dict[str, Any]:
         """Samples a single random hyperparameter configuration from a search space.
@@ -155,6 +159,8 @@ class HyperparameterTuner:
             val_ds=self.val_dataset,
             pretrained=self.pretrained,
             model_config=self.model_config,
+            dist_cfg=self.dist_cfg,
+            dist_ctx=self.dist_ctx,
         )
         
         del model
@@ -174,6 +180,8 @@ def tune_and_fit(
     tokenizer: Optional[PreTrainedTokenizerBase] = None,
     pretrained: bool = True,
     model_config: Optional[PretrainedConfig] = None,
+    dist_cfg=None,
+    dist_ctx=None,
 ) -> Tuple[TransformerArchitecture, Dict[str, Any]]:
     """Optionally tunes hyperparameters and trains the final model on the provided splits.
 
@@ -213,6 +221,8 @@ def tune_and_fit(
             tokenizer=tokenizer,
             pretrained=pretrained,
             model_config=model_config,
+            dist_cfg=dist_cfg,
+            dist_ctx=dist_ctx,
         )
 
     if model_cfg.resume_path:
@@ -230,6 +240,8 @@ def tune_and_fit(
         tuning_space=tuning_space,
         pretrained=pretrained,
         model_config=model_config,
+        dist_cfg=dist_cfg,
+        dist_ctx=dist_ctx,
     )
     tune_res = tuner.execute_tuning(current_seed=model_cfg.seed)
 
@@ -239,7 +251,8 @@ def tune_and_fit(
         if hasattr(train_cfg, key):
             setattr(train_cfg, key, value)
 
-    print(f"[*] Tuning finished | best val loss {tune_res['best_val_loss']:.4f} | config: {best}")
+    if dist_ctx is None or dist_ctx.is_main:
+        print(f"[*] Tuning finished | best val loss {tune_res['best_val_loss']:.4f} | config: {best}")
     return fit(
         train_stories=train_stories,
         train_points=train_points,
@@ -250,6 +263,8 @@ def tune_and_fit(
         tokenizer=tok,
         pretrained=pretrained,
         model_config=model_config,
+        dist_cfg=dist_cfg,
+        dist_ctx=dist_ctx,
     )
 
 

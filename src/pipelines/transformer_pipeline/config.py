@@ -20,7 +20,7 @@ class ModelConfig:
 class TrainingConfig:
     """All tunable hyperparameters and execution configurations."""
     # Structural Hyperparameters
-    strategy: Literal["fullfreeze", "partialfreeze", "unfreeze"] = "fullfreeze"
+    strategy: Literal["fullfreeze", "partialfreeze", "unfreeze", "lora", "qlora"] = "fullfreeze"
     pooling: Literal["cls", "eos", "mean", "max", "self-attentive"] = "self-attentive"
     activation_fn: Literal["gelu", "relu", "silu"] = "gelu"
     optimizer_type: Literal["adamw", "adam"] = "adamw"
@@ -43,9 +43,23 @@ class TrainingConfig:
     llrd_factor: float = 0.9
     unfreeze_layers_from: int = 8
 
+    # LoRA / QLoRA Hyperparameters (only used by strategy "lora" / "qlora"; adapters train with backbone_lr)
+    lora_r: int = 16
+    lora_alpha: int = 32
+    lora_dropout: float = 0.05
+    lora_target_modules: Any = "all-linear" # "all-linear" or a list of module names, e.g. ["query", "value"]
+
     # Regularization Hyperparameters
     weight_decay: float = 0.01
     dropout_prob: float = 0.20
+
+
+@dataclass
+class DistributedConfig:
+    """Configuration for multi-GPU distributed training (DDP or FSDP) over NCCL."""
+    strategy: Literal["none", "ddp", "fsdp"] = "none"
+    ddp_find_unused_parameters: bool = True
+    fsdp_reshard_after_forward: bool = True
     
     
 @dataclass

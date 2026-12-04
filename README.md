@@ -51,12 +51,25 @@ accelerate estimate-memory "HuggingFace model path"
   --> Usergrid Project
 
 # TRAINING - EXAMPLE PROMPT [HOMEONE]:
-CUDA_VISIBLE_DEVICES=2 predict-complexity predict \
+# The most idle GPU on the node is selected automatically.
+predict-complexity predict \
   --train \
   --train-data data/Apache/NEWMESOS/train.json \
   --val-data data/Apache/NEWMESOS/test.json \
   --model microsoft/codebert-base \
   --seed 0
+
+# MULTI-GPU TRAINING - EXAMPLE PROMPT (NCCL):
+# --gpus N picks the N most idle GPUs and starts one worker per GPU.
+# --distributed defaults to ddp; use fsdp for models that do not fit on one GPU.
+# Setting CUDA_VISIBLE_DEVICES yourself overrides the automatic selection.
+predict-complexity predict \
+  --train \
+  --train-data data/Apache/NEWMESOS/train.json \
+  --val-data data/Apache/NEWMESOS/test.json \
+  --model microsoft/codebert-base \
+  --gpus 4 \
+  --distributed fsdp
 
 
 # DATASET DOWNLOADING - EXAMPLE PROMPT:

@@ -3,6 +3,7 @@ Global Command Line Interface for Predictive Code Complexity.
 Routes commands to the ranking, prediction, and generative pipelines.
 """
 import argparse
+import os
 import sys
 from typing import Dict
 from src.pipelines.transformer_pipeline.dataset import (
@@ -13,9 +14,10 @@ from src.pipelines.transformer_pipeline.dataset import (
 )
 from src.pipelines.transformer_pipeline.inference import TransformerPredictor
 from src.pipelines.transformer_pipeline.models import save_weights
-from src.pipelines.transformer_pipeline.training import tune_and_fit
+from src.pipelines.transformer_pipeline.training import tune_and_fit, setup_distributed, cleanup_distributed, get_full_model_state_dict
+from src.pipelines.transformer_pipeline.training.distributed import select_gpus
 from src.pipelines.ranking_pipeline.pipeline import run_ranking_pipeline
-from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace
+from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace, DistributedConfig
 
 
 def print_metrics(title: str, m: Dict[str, float]) -> None:
@@ -25,6 +27,54 @@ def print_metrics(title: str, m: Dict[str, float]) -> None:
     if "baseline_median_mae" in m:
         print(f"Median baseline MAE {m['baseline_median_mae']:.3f} | Mean baseline MAE {m['baseline_mean_mae']:.3f} "
               f"| improvement vs median {m['improvement_vs_median_pct']:+.1f}% | SA {m['sa']:.1f}%")
+
+
+def _in_torchrun_worker() -> bool:
+    """True when this process was spawned by torchrun (prevents recursive relaunching)."""
+    return "LOCAL_RANK" in os.environ
+
+
+def prepare_gpus(args: argparse.Namespace) -> None:
+    """Selects idle GPUs for this run, validates --gpus, and defaults the strategy to DDP for multi-GPU training.
+
+    Must run before CUDA is initialized. Inference paths always use a single GPU.
+    """
+    import torch
+
+    if args.gpus < 1:
+        print("[!] Error: --gpus must be >= 1.")
+        sys.exit(1)
+    if not args.train:
+        args.gpus = 1
+
+    try:
+        select_gpus(args.gpus)
+    except RuntimeError as e:
+        print(f"[!] Error: {e}")
+        sys.exit(1)
+
+    if args.gpus == 1:
+        return
+    if not torch.cuda.is_available():
+        print("[!] Error: --gpus > 1 requires CUDA (NCCL backend).")
+        sys.exit(1)
+    available = torch.cuda.device_count()
+    if args.gpus > available:
+        print(f"[!] Error: --gpus {args.gpus} requested but only {available} CUDA device(s) are visible.")
+        sys.exit(1)
+    if args.distributed == "none":
+        print("[!] Error: --distributed none conflicts with --gpus > 1.")
+        sys.exit(1)
+    if args.distributed is None:
+        args.distributed = "ddp"
+
+
+def launch_torchrun(nproc: int) -> None:
+    """Re-launches the current CLI invocation under torchrun with one worker per GPU."""
+    from torch.distributed.run import main as torchrun_main
+
+    print(f"[*] Launching {nproc} NCCL worker processes via torchrun")
+    torchrun_main(["--standalone", f"--nproc-per-node={nproc}", "-m", "src", *sys.argv[1:]])
 
 
 def setup_parser() -> argparse.ArgumentParser:
@@ -119,8 +169,18 @@ def setup_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument("--weight-decay", type=float, help="Weight decay for optimizer")
     
     # Freezing Strategy
-    predict_parser.add_argument("--strategy", type=str, choices=["fullfreeze", "partialfreeze", "unfreeze"], help="Freezing strategy")
-    predict_parser.add_argument("--unfreeze-layers-from", type=int, help="Layer index to unfreeze from (for partialfreeze)")   
+    predict_parser.add_argument("--strategy", type=str, choices=["fullfreeze", "partialfreeze", "unfreeze", "lora", "qlora"], help="Freezing strategy (lora/qlora: frozen backbone + trainable low-rank adapters; qlora loads the backbone in 4-bit)")
+    predict_parser.add_argument("--unfreeze-layers-from", type=int, help="Layer index to unfreeze from (for partialfreeze)")
+
+    # LoRA / QLoRA (only used with --strategy lora/qlora; adapters train with --backbone-lr, typically 1e-4 to 2e-4)
+    predict_parser.add_argument("--lora-r", type=int, help="Rank of the LoRA update matrices")
+    predict_parser.add_argument("--lora-alpha", type=int, help="LoRA scaling factor (effective scale = alpha / r)")
+    predict_parser.add_argument("--lora-dropout", type=float, help="Dropout applied to the LoRA adapter inputs")
+    predict_parser.add_argument("--lora-target-modules", type=str, nargs="+", help="Modules receiving adapters: 'all-linear' or names such as query value")
+
+    # Distributed Training (NCCL). --gpus > 1 launches torchrun internally.
+    predict_parser.add_argument("--gpus", type=int, default=1, help="Number of GPUs to train on (>1 spawns one worker process per GPU)")
+    predict_parser.add_argument("--distributed", type=str, choices=["none", "ddp", "fsdp"], help="Multi-GPU strategy (default: ddp when --gpus > 1)")
     
     # ==========================================
     # 3. GENERATIVE PIPELINE SUBCOMMAND (Placeholder)
@@ -208,7 +268,11 @@ def main():
         )
     elif args.command == "predict":
         weights_path = args.weights
-        
+
+        # torchrun workers inherit the parent's GPU selection via CUDA_VISIBLE_DEVICES
+        if not _in_torchrun_worker():
+            prepare_gpus(args)
+
         if args.train:
             if not args.train_data or not args.val_data:
                 print("[!] Error: --train-data and --val-data paths are required for training.")
@@ -218,102 +282,130 @@ def main():
             if args.resume_path and args.tune:
                 print("[!] Error: --resume-path cannot be combined with --tune.")
                 sys.exit(1)
- 
-            print(f"[*] Loading training data from: {args.train_data}")
-            train_stories, train_points = load_dataset_file(args.train_data)
-            
-            print(f"[*] Loading validation data from: {args.val_data}")
-            val_stories, val_points = load_dataset_file(args.val_data)
- 
-            # Create configs, using argparse values only if explicitly provided
-            model_kwargs = {k: v for k, v in {
-                "model_name": args.model, 
-                "max_length": args.max_length,
-                "num_classes": args.num_classes,
-                "seed": args.seed,
-                "run_dir": args.run_dir, 
-                "resume_path": args.resume_path,
+
+            if args.strategy == "qlora" and args.distributed == "fsdp":
+                print("[!] Error: --strategy qlora cannot be combined with --distributed fsdp; use --distributed ddp.")
+                sys.exit(1)
+
+            if args.gpus > 1 and not _in_torchrun_worker():
+                launch_torchrun(args.gpus)
+                return
+
+            dist_kwargs = {k: v for k, v in {
+                "strategy": args.distributed,
             }.items() if v is not None}
-            model_cfg = ModelConfig(**model_kwargs)
-            tokenizer = build_tokenizer(model_cfg.model_name)
+            dist_cfg = DistributedConfig(**dist_kwargs)
+            dist_ctx = setup_distributed(dist_cfg)
 
-            train_kwargs = {k: v for k, v in {
-                "pooling": args.pooling,
-                "head_type": args.head_type,
-                "regression_loss": args.regression_loss,
-                "huber_delta": args.huber_delta,
-                "target_transform": args.target_transform,
-                "mlp_head_width": args.mlp_head_width,
-                "activation_fn": args.activation_fn,
-                "dropout_prob": args.dropout_prob,
-                "batch_size": args.batch_size, 
-                "epochs": args.epochs, 
-                "patience": args.patience, 
-                "freeze_epochs": args.freeze_epochs, 
-                "warmup_ratio": args.warmup_ratio,
-                "backbone_lr": args.backbone_lr, 
-                "head_lr": args.head_lr, 
-                "llrd_factor": args.llrd_factor,
-                "weight_decay": args.weight_decay, 
-                "strategy": args.strategy,
-                "unfreeze_layers_from": args.unfreeze_layers_from,
-            }.items() if v is not None}
-            train_cfg = TrainingConfig(**train_kwargs)
+            try:
+                if dist_ctx.is_main:
+                    print(f"[*] Loading training data from: {args.train_data}")
+                train_stories, train_points = load_dataset_file(args.train_data)
 
-            if train_cfg.head_type == "coral" and (
-                args.target_transform not in (None, "none")
-                or args.regression_loss is not None
-                or args.huber_delta is not None
-            ):
-                print("[!] --target-transform / --regression-loss / --huber-delta only apply to "
-                      "--head-type regression and are ignored.")
+                if dist_ctx.is_main:
+                    print(f"[*] Loading validation data from: {args.val_data}")
+                val_stories, val_points = load_dataset_file(args.val_data)
 
-            print(f"[*] Initializing Prediction Pipeline Backbone: {args.model} | Head: {train_cfg.head_type}")
+                # Create configs, using argparse values only if explicitly provided
+                model_kwargs = {k: v for k, v in {
+                    "model_name": args.model, 
+                    "max_length": args.max_length,
+                    "num_classes": args.num_classes,
+                    "seed": args.seed,
+                    "run_dir": args.run_dir, 
+                    "resume_path": args.resume_path,
+                }.items() if v is not None}
+                model_cfg = ModelConfig(**model_kwargs)
+                tokenizer = build_tokenizer(model_cfg.model_name)
 
-            print("================================================================================")
-            print("STARTING STORY POINT PREDICTION PIPELINE TRAINING")
-            print(f"Backbone: {args.model} | Head: {train_cfg.head_type} | Hyperparameter Tuning: {args.tune}")
-            print("================================================================================")
+                train_kwargs = {k: v for k, v in {
+                    "pooling": args.pooling,
+                    "head_type": args.head_type,
+                    "regression_loss": args.regression_loss,
+                    "huber_delta": args.huber_delta,
+                    "target_transform": args.target_transform,
+                    "mlp_head_width": args.mlp_head_width,
+                    "activation_fn": args.activation_fn,
+                    "dropout_prob": args.dropout_prob,
+                    "batch_size": args.batch_size, 
+                    "epochs": args.epochs, 
+                    "patience": args.patience, 
+                    "freeze_epochs": args.freeze_epochs, 
+                    "warmup_ratio": args.warmup_ratio,
+                    "backbone_lr": args.backbone_lr, 
+                    "head_lr": args.head_lr, 
+                    "llrd_factor": args.llrd_factor,
+                    "weight_decay": args.weight_decay, 
+                    "strategy": args.strategy,
+                    "unfreeze_layers_from": args.unfreeze_layers_from,
+                    "lora_r": args.lora_r,
+                    "lora_alpha": args.lora_alpha,
+                    "lora_dropout": args.lora_dropout,
+                    "lora_target_modules": args.lora_target_modules,
+                }.items() if v is not None}
+                train_cfg = TrainingConfig(**train_kwargs)
 
-            tune_cfg = TuningSearchSpace()
+                if dist_ctx.is_main:
+                    if train_cfg.head_type == "coral" and (
+                        args.target_transform not in (None, "none")
+                        or args.regression_loss is not None
+                        or args.huber_delta is not None
+                    ):
+                        print("[!] --target-transform / --regression-loss / --huber-delta only apply to "
+                              "--head-type regression and are ignored.")
 
-            model, metrics = tune_and_fit(
-                train_stories=train_stories,
-                train_points=train_points,
-                val_stories=val_stories,
-                val_points=val_points,
-                model_cfg=model_cfg,
-                train_cfg=train_cfg,
-                tuning_space=tune_cfg,
-                run_tuning=args.tune,
-                tokenizer=tokenizer,
-            )
+                    print(f"[*] Initializing Prediction Pipeline Backbone: {args.model} | Head: {train_cfg.head_type} | Distributed: {dist_ctx.strategy} (world_size={dist_ctx.world_size})")
 
-            # AUTOMATIC WEIGHT SAVING ON TRAINING COMPLETION (the trainer has already restored the best epoch)
-            save_weights(model, weights_path, model_cfg, train_cfg)
+                    print("================================================================================")
+                    print("STARTING STORY POINT PREDICTION PIPELINE TRAINING")
+                    print(f"Backbone: {args.model} | Head: {train_cfg.head_type} | Distributed: {dist_ctx.strategy} | Hyperparameter Tuning: {args.tune}")
+                    print("================================================================================")
 
-            print("================================================================================")
-            summary_msg = (
-                f"TRAINING COMPLETE | Best epoch: {metrics.get('best_epoch')} | "
-                f"Val Loss: {metrics.get('best_val_loss', 0.0):.4f} | "
-                f"Val MAE (points): {metrics.get('val_mae', 0.0):.4f}"
-            )
-            if train_cfg.head_type == "coral":
-                summary_msg += f" | Val MAE (rank): {metrics.get('val_mae_rank', 0.0):.4f}"
-            print(summary_msg)
-            print("================================================================================")
+                tune_cfg = TuningSearchSpace()
 
-            predictor = TransformerPredictor(
-                model=model,
-                model_cfg=model_cfg,
-                tokenizer=tokenizer,
-                train_cfg=train_cfg,
-            )
-            print_metrics("VALIDATION", predictor.evaluate(val_stories, val_points, train_points))
-            if args.test_data:
-                print(f"[*] Loading test data from: {args.test_data}")
-                test_stories, test_points = load_dataset_file(args.test_data)
-                print_metrics("TEST", predictor.evaluate(test_stories, test_points, train_points))
+                model, metrics = tune_and_fit(
+                    train_stories=train_stories,
+                    train_points=train_points,
+                    val_stories=val_stories,
+                    val_points=val_points,
+                    model_cfg=model_cfg,
+                    train_cfg=train_cfg,
+                    tuning_space=tune_cfg,
+                    run_tuning=args.tune,
+                    tokenizer=tokenizer,
+                    dist_cfg=dist_cfg,
+                    dist_ctx=dist_ctx,
+                )
+
+                # Collectively gather full unsharded weights (required for FSDP2) before saving on rank 0
+                full_sd = get_full_model_state_dict(model, dist_ctx)
+                if dist_ctx.is_main:
+                    save_weights(model, weights_path, model_cfg, train_cfg, state_dict=full_sd)
+
+                    print("================================================================================")
+                    summary_msg = (
+                        f"TRAINING COMPLETE | Best epoch: {metrics.get('best_epoch')} | "
+                        f"Val Loss: {metrics.get('best_val_loss', 0.0):.4f} | "
+                        f"Val MAE (points): {metrics.get('val_mae', 0.0):.4f}"
+                    )
+                    if train_cfg.head_type == "coral":
+                        summary_msg += f" | Val MAE (rank): {metrics.get('val_mae_rank', 0.0):.4f}"
+                    print(summary_msg)
+                    print("================================================================================")
+
+                    # Load unsharded weights on rank 0 so evaluation works identically for plain, DDP, and FSDP2
+                    predictor = TransformerPredictor.from_checkpoint(
+                        load_path=weights_path,
+                        device=dist_ctx.device,
+                        tokenizer=tokenizer,
+                    )
+                    print_metrics("VALIDATION", predictor.evaluate(val_stories, val_points, train_points))
+                    if args.test_data:
+                        print(f"[*] Loading test data from: {args.test_data}")
+                        test_stories, test_points = load_dataset_file(args.test_data)
+                        print_metrics("TEST", predictor.evaluate(test_stories, test_points, train_points))
+            finally:
+                cleanup_distributed(dist_ctx)
 
         elif args.story:
             predictor = TransformerPredictor.from_checkpoint(weights_path)
