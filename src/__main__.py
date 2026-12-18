@@ -128,7 +128,13 @@ def setup_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument("--train-data", type=str, help="Path to training dataset (.json, .jsonl or .csv)")
     predict_parser.add_argument("--val-data", type=str, help="Path to validation dataset (.json, .jsonl or .csv)")
     predict_parser.add_argument("--test-data", type=str, help="Optional held-out test set; evaluated ONCE after training")
-    predict_parser.add_argument("--tune", action="store_true", help="Run hyperparameter tuning before training (uses config.py boundaries)")
+    predict_parser.add_argument("--tune", action="store_true", help="Run Optuna hyperparameter tuning before training (uses config.py boundaries)")
+    predict_parser.add_argument("--tune-sampler", type=str, choices=["tpe", "grid"], help="Optuna search sampler ('tpe' Bayesian search or exhaustive 'grid' search)")
+    predict_parser.add_argument("--n-trials", type=int, help="Number of Optuna trials when using the TPE sampler (ignored for grid search)")
+    predict_parser.add_argument("--tune-epochs", type=int, help="Maximum training epochs per tuning trial")
+    predict_parser.add_argument("--tune-patience", type=int, help="Early-stopping patience per tuning trial")
+    predict_parser.add_argument("--tune-pruner", action="store_const", const=True, default=None, help="Enable Optuna MedianPruner to abort underperforming trials early")
+    predict_parser.add_argument("--tune-sqlite", action="store_const", const=True, default=None, help="Persist Optuna trials to a temporary SQLite DB for crash resumption (deleted after tuning finishes)")
     predict_parser.add_argument("--weights", type=str, default="binaries/story_point_model.pt", help="Path to save/load model weights")
     predict_parser.add_argument("--story", type=str, help="Single User Story text string to run inference on")
 
@@ -345,6 +351,16 @@ def main():
                 }.items() if v is not None}
                 train_cfg = TrainingConfig(**train_kwargs)
 
+                tune_kwargs = {k: v for k, v in {
+                    "sampler": args.tune_sampler,
+                    "n_trials": args.n_trials,
+                    "tune_epochs": args.tune_epochs,
+                    "tune_patience": args.tune_patience,
+                    "use_pruner": args.tune_pruner,
+                    "use_sqlite": args.tune_sqlite,
+                }.items() if v is not None}
+                tune_cfg = TuningSearchSpace(**tune_kwargs)
+
                 if dist_ctx.is_main:
                     if train_cfg.head_type == "coral" and (
                         args.target_transform not in (None, "none")
@@ -358,10 +374,9 @@ def main():
 
                     print("================================================================================")
                     print("STARTING STORY POINT PREDICTION PIPELINE TRAINING")
-                    print(f"Backbone: {args.model} | Head: {train_cfg.head_type} | Distributed: {dist_ctx.strategy} | Hyperparameter Tuning: {args.tune}")
+                    tune_info = f"{args.tune} (sampler={tune_cfg.sampler}, pruner={tune_cfg.use_pruner}, sqlite={tune_cfg.use_sqlite})" if args.tune else "False"
+                    print(f"Backbone: {args.model} | Head: {train_cfg.head_type} | Distributed: {dist_ctx.strategy} | Hyperparameter Tuning: {tune_info}")
                     print("================================================================================")
-
-                tune_cfg = TuningSearchSpace()
 
                 model, metrics = tune_and_fit(
                     train_stories=train_stories,

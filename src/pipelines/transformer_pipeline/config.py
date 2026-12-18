@@ -64,7 +64,7 @@ class DistributedConfig:
     
 @dataclass
 class TuningSearchSpace:
-    """Defines parameter spaces over which hyperparameter tuning is performed."""
+    """Defines parameter spaces and Optuna execution options for hyperparameter tuning."""
     # Search Space Boundaries
     # List instead of Literal for search spaces. Literal does not produce an iterable datastructure
     head_lr: List[float] = field(default_factory=lambda: [3e-4, 1e-3, 3e-3])
@@ -73,15 +73,27 @@ class TuningSearchSpace:
     dropout_prob: List[float] = field(default_factory=lambda: [0.1, 0.2, 0.3])
     mlp_head_width: List[int] = field(default_factory=lambda: [128, 256, 512])
     batch_size: List[int] = field(default_factory=lambda: [16, 32])
-    
+
     # Tuning Execution Constraints
-    num_random_trials: int = 5
+    sampler: Literal["tpe", "grid"] = "tpe"
+    n_trials: int = 15
     tune_epochs: int = 15
     tune_patience: int = 5
+    use_pruner: bool = False
+    use_sqlite: bool = False
+    tuning_dir: str = "binaries/tuning"
+    study_name: str = "transformer_tuning"
 
-    def get_search_space(self) -> Dict[str, List[Any]]:
-        """Extracts strictly the hyperparameter arrays as a dictionary."""
-        return {
+    def get_search_space(self, strategy=None):
+        """Extracts the active hyperparameter search space for the given freezing strategy.
+
+        Args:
+            strategy: Optional backbone freezing strategy; omits backbone_lr when set to 'fullfreeze'.
+
+        Returns:
+            Dictionary mapping active hyperparameter names to their candidate value lists.
+        """
+        space = {
             "head_lr": self.head_lr,
             "backbone_lr": self.backbone_lr,
             "weight_decay": self.weight_decay,
@@ -89,3 +101,6 @@ class TuningSearchSpace:
             "mlp_head_width": self.mlp_head_width,
             "batch_size": self.batch_size,
         }
+        if strategy == "fullfreeze":
+            space.pop("backbone_lr")
+        return space

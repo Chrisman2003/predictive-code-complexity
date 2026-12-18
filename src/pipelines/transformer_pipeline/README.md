@@ -29,7 +29,7 @@ src/pipelines/transformer_pipeline/
     __init__.py
     losses.py               CoralOrdinalLoss
     trainer.py              EarlyStopping, TransformerTrainer, fit, and run artifact helpers
-    tuner.py                Two-stage HyperparameterTuner and tune_and_fit entrypoint
+    tuner.py                Optuna HyperparameterTuner (TPE / Grid Search) and tune_and_fit entrypoint
   inference/
     __init__.py
     predictor.py            TransformerPredictor and standalone predict/predict_proba/evaluate helpers
@@ -81,11 +81,15 @@ Checkpoints written before this refactor use a different head and cannot be load
 
 
 ## Hyperparameter tuning
-`--tune` runs a two-stage search before the final training:
-1. **Random search** over head learning rate, backbone learning rate, weight decay, dropout, head width and batch size.
-2. **Focused grid** around the best random configuration.
+`--tune` runs **Optuna** hyperparameter optimization before final training, configured through `TuningSearchSpace` in `config.py` and CLI flags:
+- **Sampler (`--tune-sampler {tpe,grid}`, default `tpe`):**
+  - `tpe`: Bayesian search (`TPESampler`) over continuous `[min, max]` ranges for float hyperparameters (log-scale for learning rates and weight decay, linear for dropout) and categorical choices for integer parameters (`mlp_head_width`, `batch_size`), running for `--n-trials` trials.
+  - `grid`: Exhaustive Cartesian search (`GridSampler`) over all discrete candidate lists (`--n-trials` is ignored).
+- **Strategy-aware space:** `backbone_lr` is automatically omitted when `--strategy fullfreeze` is active.
+- **Pruning (`--tune-pruner`):** Enables Optuna's `MedianPruner` to report validation loss after each epoch and terminate unpromising trials early.
+- **Resumable SQLite storage (`--tune-sqlite`):** Persists trials to a temporary SQLite database under `binaries/tuning/` so an interrupted tuning run resumes from the last finished trial. On successful completion, `tuning_summary.json` is written and the temporary SQLite database is deleted automatically.
 
-Each configuration trains for a shortened schedule and is scored by mean validation loss over several seeds. The winner is then trained with the normal epoch and patience settings. Tuning uses the same training code as the final run. Expect it to take many times longer than a single training run.
+The winning configuration is applied to `TrainingConfig` and retrained with the full epoch and patience settings.
 
 
 

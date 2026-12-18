@@ -428,7 +428,7 @@ class TransformerTrainer:
         barrier(self.dist_ctx)
 
     # ----------------------------------------------------------------- train
-    def train(self, resume_path: Optional[str] = None) -> Dict[str, Any]:
+    def train(self, resume_path: Optional[str] = None, epoch_callback=None) -> Dict[str, Any]:
         """Executes the complete training loop for the True CORAL model.
 
         Manages the two-phase training protocol (freezing and unfreezing the transformer backbone), dynamic step-wise learning rate scheduling, batch processing, gradient 
@@ -515,6 +515,9 @@ class TransformerTrainer:
                         f"    └─ [Summary] Train Loss: {train_loss:.4f} | Val Loss: {val['loss']:.4f}\n"
                         f"    └─ [Points]  Val MAE: {val['mae_points']:.4f} | Pred std dev: {val['pred_pts_std']:.3f}"
                     )
+
+            if epoch_callback is not None:
+                epoch_callback(epoch, val["loss"])
         
             if val["loss"] < self.best_val_loss:
                 self.best_val_loss = val["loss"]
@@ -577,6 +580,7 @@ class TransformerTrainer:
         model_config: Optional[PretrainedConfig] = None,
         dist_cfg=None,
         dist_ctx=None,
+        epoch_callback=None,
     ) -> Tuple[TransformerArchitecture, Dict[str, Any]]:
         """Orchestrates the complete initialization and execution of the training pipeline.
 
@@ -645,7 +649,7 @@ class TransformerTrainer:
             dist_ctx=active_ctx,
         )
 
-        metrics = trainer.train(resume_path=model_cfg.resume_path)
+        metrics = trainer.train(resume_path=model_cfg.resume_path, epoch_callback=epoch_callback)
         return model, metrics
 
 

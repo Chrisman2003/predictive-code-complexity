@@ -23,6 +23,7 @@ dependencies = [
 	"transformers>=4.30,<5.0",
 	"peft>=0.14",            # LoRA / QLoRA adapters
 	"bitsandbytes>=0.43",    # QLoRA 4-bit quantization (CUDA)
+	"optuna>=3.6",           # Hyperparameter optimization (TPE / Grid)
 ]
 
 [project.optional-dependencies]
