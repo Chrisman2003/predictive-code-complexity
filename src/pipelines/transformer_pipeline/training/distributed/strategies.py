@@ -62,7 +62,7 @@ def wrap_model(model, ctx, dist_cfg=None):
         )
 
     if ctx.strategy == "fsdp":
-        if getattr(model, "fine_tuning", None) == "qlora":
+        if getattr(model, "fine_tune", None) == "qlora":
             raise ValueError("QLoRA (4-bit backbone) cannot be sharded with FSDP; use --distributed ddp.")
         reshard = getattr(dist_cfg, "fsdp_reshard_after_forward", True) if dist_cfg is not None else True
         mesh = init_device_mesh("cuda", (ctx.world_size,))

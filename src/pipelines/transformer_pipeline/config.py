@@ -20,7 +20,7 @@ class ModelConfig:
 class TrainingConfig:
     """All tunable hyperparameters and execution configurations."""
     # Structural Hyperparameters
-    fine_tuning: Literal["fullfreeze", "partialfreeze", "unfreeze", "lora", "qlora"] = "fullfreeze"
+    fine_tune: Literal["fullfreeze", "partialfreeze", "unfreeze", "lora", "qlora"] = "fullfreeze"
     pooling: Literal["cls", "eos", "mean", "max", "self-attentive"] = "self-attentive"
     activation_fn: Literal["gelu", "relu", "silu"] = "gelu"
     optimizer_type: Literal["adamw", "adam"] = "adamw"
@@ -43,11 +43,15 @@ class TrainingConfig:
     llrd_factor: float = 0.9
     unfreeze_layers_from: int = 8
 
-    # LoRA / QLoRA Hyperparameters (only used by fine_tuning "lora" / "qlora"; adapters train with backbone_lr)
+    # LoRA / QLoRA Hyperparameters (only used by fine_tune "lora" / "qlora"; adapters train with backbone_lr)
     lora_r: int = 16
     lora_alpha: int = 32
     lora_dropout: float = 0.05
     lora_target_modules: Any = "all-linear" # "all-linear" or a list of module names, e.g. ["query", "value"]
+
+    # Memory / Speed
+    gradient_checkpointing: bool = False # Recompute backbone activations in backward: far less memory, ~30% slower
+    bf16: bool = False # Run the backbone under bfloat16 autocast (pooler, head and loss stay fp32)
 
     # Regularization Hyperparameters
     weight_decay: float = 0.01
@@ -84,11 +88,11 @@ class TuningSearchSpace:
     tuning_dir: Optional[str] = None
     study_name: str = "transformer_tuning"
 
-    def get_search_space(self, fine_tuning=None):
+    def get_search_space(self, fine_tune=None):
         """Extracts the active hyperparameter search space for the given fine-tuning mode.
 
         Args:
-            fine_tuning: Optional fine-tuning mode; omits backbone_lr when set to 'fullfreeze'.
+            fine_tune: Optional fine-tuning mode; omits backbone_lr when set to 'fullfreeze'.
 
         Returns:
             Dictionary mapping active hyperparameter names to their candidate value lists.
@@ -101,7 +105,7 @@ class TuningSearchSpace:
             "mlp_head_width": self.mlp_head_width,
             "batch_size": self.batch_size,
         }
-        if fine_tuning == "fullfreeze":
+        if fine_tune == "fullfreeze":
             space.pop("backbone_lr")
         return space
 

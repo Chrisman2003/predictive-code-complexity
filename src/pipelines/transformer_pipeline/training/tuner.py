@@ -200,7 +200,7 @@ class HyperparameterTuner:
             "sampler": self.tuning_space.sampler,
             "use_pruner": self.tuning_space.use_pruner,
             "seed": current_seed,
-            "fine_tuning": self.base_train_cfg.fine_tuning,
+            "fine_tune": self.base_train_cfg.fine_tune,
             "n_trials_total": len(study.trials),
             "n_complete": n_complete,
             "n_pruned": n_pruned,
@@ -264,7 +264,7 @@ class HyperparameterTuner:
         if self.dist_ctx is not None and self.dist_ctx.is_distributed and not self.dist_ctx.is_main:
             return self._run_worker_loop(current_seed)
 
-        search_space = self.tuning_space.get_search_space(self.base_train_cfg.fine_tuning)
+        search_space = self.tuning_space.get_search_space(self.base_train_cfg.fine_tune)
         study, storage, sqlite_path = self._build_study(search_space, current_seed)
 
         finished_states = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED)

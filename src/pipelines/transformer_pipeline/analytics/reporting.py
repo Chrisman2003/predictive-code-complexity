@@ -117,7 +117,7 @@ def write_test_tables(run_dir, test_metrics, model_cfg=None, train_cfg=None, tes
     if train_cfg is not None:
         context.append(f"- **Head:** `{train_cfg.head_type}`")
         context.append(f"- **Pooling:** `{train_cfg.pooling}`")
-        context.append(f"- **Fine-Tuning:** `{train_cfg.fine_tuning}`")
+        context.append(f"- **Fine-Tuning:** `{train_cfg.fine_tune}`")
     if test_data_path:
         context.append(f"- **Test Dataset:** `{test_data_path}`")
     if context:

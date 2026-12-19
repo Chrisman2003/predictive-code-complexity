@@ -11,16 +11,16 @@ ADAPTER_PARAM_TAG = "lora_" # Substring PEFT puts into every LoRA parameter name
 UNUSED_BACKBONE_MODULES = r"(.*\.)?pooler(\..*)?" # HF pooler head: unused, since pooling runs on last_hidden_state
 
 
-def is_adapter_fine_tuning(fine_tuning):
+def is_adapter_fine_tune(fine_tune):
     """Checks whether a fine-tuning mode trains low-rank adapters instead of backbone weights.
 
     Args:
-        fine_tuning (str): Fine-tuning mode from the TrainingConfig.
+        fine_tune (str): Fine-tuning mode from the TrainingConfig.
 
     Returns:
         bool: True for 'lora' and 'qlora', False otherwise.
     """
-    return fine_tuning in ADAPTER_STRATEGIES
+    return fine_tune in ADAPTER_STRATEGIES
 
 
 def is_adapter_param(name):
@@ -35,7 +35,7 @@ def is_adapter_param(name):
     return ADAPTER_PARAM_TAG in name
 
 
-def load_pretrained_backbone(model_name, config, fine_tuning):
+def load_pretrained_backbone(model_name, config, fine_tune):
     """Loads the pretrained Hugging Face backbone, quantized to 4-bit NF4 for QLoRA.
 
     QLoRA places the quantized backbone directly onto the active CUDA device, since 4-bit weights
@@ -44,7 +44,7 @@ def load_pretrained_backbone(model_name, config, fine_tuning):
     Args:
         model_name (str): Hugging Face model identifier.
         config (PretrainedConfig): Backbone configuration.
-        fine_tuning (str): Fine-tuning mode from the TrainingConfig.
+        fine_tune (str): Fine-tuning mode from the TrainingConfig.
 
     Returns:
         PreTrainedModel: The loaded backbone.
@@ -52,7 +52,7 @@ def load_pretrained_backbone(model_name, config, fine_tuning):
     Raises:
         RuntimeError: If QLoRA is requested without an available CUDA device.
     """
-    if fine_tuning != "qlora":
+    if fine_tune != "qlora":
         return AutoModel.from_pretrained(model_name, config=config)
     if not torch.cuda.is_available():
         raise RuntimeError("QLoRA requires a CUDA GPU (bitsandbytes 4-bit quantization).")

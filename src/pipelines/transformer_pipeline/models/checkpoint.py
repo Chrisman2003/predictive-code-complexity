@@ -4,7 +4,7 @@ from typing import Optional, Tuple
 import torch
 from transformers import PretrainedConfig
 from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig
-from src.pipelines.transformer_pipeline.models.adapters import is_adapter_fine_tuning
+from src.pipelines.transformer_pipeline.models.adapters import is_adapter_fine_tune
 from src.pipelines.transformer_pipeline.models.architecture import TransformerArchitecture
 
 
@@ -99,8 +99,9 @@ def load_weights(
 
     saved_model_cfg_dict = dict(checkpoint.get("model_cfg", {}))
     saved_train_cfg_dict = dict(checkpoint.get("train_cfg", {}))
-    if "strategy" in saved_train_cfg_dict: # Checkpoints saved before the strategy -> fine_tuning rename
-        saved_train_cfg_dict.setdefault("fine_tuning", saved_train_cfg_dict.pop("strategy"))
+    for legacy_key in ("strategy", "fine_tuning"): # Checkpoints saved before the fine_tune rename
+        if legacy_key in saved_train_cfg_dict:
+            saved_train_cfg_dict.setdefault("fine_tune", saved_train_cfg_dict.pop(legacy_key))
 
     if "model_name" in checkpoint:
         saved_model_cfg_dict["model_name"] = checkpoint["model_name"]
@@ -112,7 +113,7 @@ def load_weights(
     loaded_model_cfg = ModelConfig(**saved_model_cfg_dict)
     loaded_train_cfg = TrainingConfig(**saved_train_cfg_dict)
 
-    adapters = is_adapter_fine_tuning(loaded_train_cfg.fine_tuning) # Adapter checkpoints lack the backbone weights
+    adapters = is_adapter_fine_tune(loaded_train_cfg.fine_tune) # Adapter checkpoints lack the backbone weights
     model = TransformerArchitecture(
         model_cfg=loaded_model_cfg,
         train_cfg=loaded_train_cfg,

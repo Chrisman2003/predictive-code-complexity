@@ -3,7 +3,7 @@ import torch.nn as nn
 from transformers import AutoModel, AutoConfig, PretrainedConfig
 from typing import List, Dict, Any, Optional
 from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig
-from src.pipelines.transformer_pipeline.models.adapters import is_adapter_fine_tuning, is_adapter_param, load_pretrained_backbone, add_lora_adapters
+from src.pipelines.transformer_pipeline.models.adapters import is_adapter_fine_tune, is_adapter_param, load_pretrained_backbone, add_lora_adapters
 from src.pipelines.transformer_pipeline.models.heads import build_mlp_head
 from src.pipelines.transformer_pipeline.models.pooling import SequencePooler
 
@@ -45,17 +45,22 @@ class TransformerArchitecture(nn.Module):
         self.backbone_lr = train_cfg.backbone_lr
         self.head_lr = train_cfg.head_lr
         self.llrd_factor = train_cfg.llrd_factor
-        self.fine_tuning = train_cfg.fine_tuning
+        self.fine_tune = train_cfg.fine_tune
         self.unfreeze_layers_from = train_cfg.unfreeze_layers_from
         self.head_type = train_cfg.head_type
         self.target_transform = train_cfg.target_transform
+        self.bf16 = train_cfg.bf16
+        if self.bf16 and torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+            raise RuntimeError("--bf16 requires a GPU with bfloat16 support (Ampere or newer).")
 
         if pretrained and config is None:
-            self.backbone = load_pretrained_backbone(self.model_name, self.config, self.fine_tuning)
+            self.backbone = load_pretrained_backbone(self.model_name, self.config, self.fine_tune)
         else:  # random init: used when restoring a full checkpoint and in offline tests
             self.backbone = AutoModel.from_config(self.config)
         if self.uses_adapters:
             self.backbone = add_lora_adapters(self.backbone, train_cfg)
+        if train_cfg.gradient_checkpointing:
+            self.backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False}) # Reentrant breaks DDP
 
         d_model = self.config.hidden_size
         self.pooler = SequencePooler(self.pooling, d_model)
@@ -72,7 +77,7 @@ class TransformerArchitecture(nn.Module):
     @property
     def uses_adapters(self):
         """True when the backbone stays frozen and only LoRA / QLoRA adapters are trained."""
-        return is_adapter_fine_tuning(self.fine_tuning)
+        return is_adapter_fine_tune(self.fine_tune)
 
     def trim_state_dict(self, state_dict):
         """Reduces a full state dictionary to the weights that must be saved for this model.
@@ -198,13 +203,13 @@ class TransformerArchitecture(nn.Module):
             frozen (bool, optional): Locks the whole backbone (adapters included) regardless of strategy, so only
                 pooler and head train. Used for the initial head-only warmup epochs. Defaults to False.
         """
-        if frozen or self.fine_tuning == "fullfreeze":
+        if frozen or self.fine_tune == "fullfreeze":
             for param in self.backbone.parameters():
                 param.requires_grad = False
         elif self.uses_adapters:
             for name, param in self.backbone.named_parameters():
                 param.requires_grad = is_adapter_param(name)
-        elif self.fine_tuning == "partialfreeze":
+        elif self.fine_tune == "partialfreeze":
             blocks = self._get_blocks() # Get the transformer blocks
             block_ids = {id(p) for blk in blocks for p in blk.parameters()} # Collect parameter IDs of all blocks
             # Freeze/unfreeze transformer non-block parameters: Token Embeddings, Position Embeddings, Poolers.
@@ -215,7 +220,7 @@ class TransformerArchitecture(nn.Module):
             for idx, blk in enumerate(blocks):
                 for p in blk.parameters():
                     p.requires_grad = idx >= self.unfreeze_layers_from # Freeze bottom layers, unfreeze top layers
-        elif self.fine_tuning == "unfreeze":
+        elif self.fine_tune == "unfreeze":
             for param in self.backbone.parameters():
                 param.requires_grad = True
 
@@ -293,9 +298,10 @@ class TransformerArchitecture(nn.Module):
         Returns:
             torch.Tensor: The pooled sequence embeddings of shape (batch_size, hidden_dim).
         """
-        outputs = self.backbone(input_ids=input_ids, attention_mask=attention_mask) # Calls forward pass on the backbone model
+        with torch.autocast(device_type=input_ids.device.type, dtype=torch.bfloat16, enabled=self.bf16 and input_ids.is_cuda):
+            outputs = self.backbone(input_ids=input_ids, attention_mask=attention_mask) # Calls forward pass on the backbone model
         hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0] # Extracts model's last hidden states
-        hidden = hidden.float() # QLoRA backbones emit bf16/fp16; pooler and head run in fp32
+        hidden = hidden.float() # bf16 / QLoRA backbones emit half precision; pooler and head run in fp32
         return self.pooler(hidden, attention_mask) # Applies pooling to obtain 1 vector representation per sequence
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:

@@ -176,14 +176,18 @@ def setup_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument("--weight-decay", type=float, help="Weight decay for optimizer")
     
     # Freezing Strategy
-    predict_parser.add_argument("--fine-tuning", type=str, choices=["fullfreeze", "partialfreeze", "unfreeze", "lora", "qlora"], help="Fine-tuning mode (lora/qlora: frozen backbone + trainable low-rank adapters; qlora loads the backbone in 4-bit)")
+    predict_parser.add_argument("--fine-tune", type=str, choices=["fullfreeze", "partialfreeze", "unfreeze", "lora", "qlora"], help="Fine-tuning mode (lora/qlora: frozen backbone + trainable low-rank adapters; qlora loads the backbone in 4-bit)")
     predict_parser.add_argument("--unfreeze-layers-from", type=int, help="Layer index to unfreeze from (for partialfreeze)")
 
-    # LoRA / QLoRA (only used with --fine-tuning lora/qlora; adapters train with --backbone-lr, typically 1e-4 to 2e-4)
+    # LoRA / QLoRA (only used with --fine-tune lora/qlora; adapters train with --backbone-lr, typically 1e-4 to 2e-4)
     predict_parser.add_argument("--lora-r", type=int, help="Rank of the LoRA update matrices")
     predict_parser.add_argument("--lora-alpha", type=int, help="LoRA scaling factor (effective scale = alpha / r)")
     predict_parser.add_argument("--lora-dropout", type=float, help="Dropout applied to the LoRA adapter inputs")
     predict_parser.add_argument("--lora-target-modules", type=str, nargs="+", help="Modules receiving adapters: 'all-linear' or names such as query value")
+
+    # Memory / Speed
+    predict_parser.add_argument("--gradient-checkpointing", action="store_true", default=None, help="Recompute backbone activations during backward (large models / long sequences)")
+    predict_parser.add_argument("--bf16", action="store_true", default=None, help="Run the backbone in bfloat16 mixed precision (Ampere+ GPUs)")
 
     # Distributed Training (NCCL). --gpus > 1 launches torchrun internally.
     predict_parser.add_argument("--gpus", type=int, default=1, help="Number of GPUs to train on (>1 spawns one worker process per GPU)")
@@ -320,8 +324,8 @@ def main():
                 print("[!] Error: --resume-path cannot be combined with --tune.")
                 sys.exit(1)
 
-            if args.fine_tuning == "qlora" and args.distributed == "fsdp":
-                print("[!] Error: --fine-tuning qlora cannot be combined with --distributed fsdp; use --distributed ddp.")
+            if args.fine_tune == "qlora" and args.distributed == "fsdp":
+                print("[!] Error: --fine-tune qlora cannot be combined with --distributed fsdp; use --distributed ddp.")
                 sys.exit(1)
 
             if args.gpus > 1 and not _in_torchrun_worker():
@@ -377,12 +381,14 @@ def main():
                     "head_lr": args.head_lr, 
                     "llrd_factor": args.llrd_factor,
                     "weight_decay": args.weight_decay, 
-                    "fine_tuning": args.fine_tuning,
+                    "fine_tune": args.fine_tune,
                     "unfreeze_layers_from": args.unfreeze_layers_from,
                     "lora_r": args.lora_r,
                     "lora_alpha": args.lora_alpha,
                     "lora_dropout": args.lora_dropout,
                     "lora_target_modules": args.lora_target_modules,
+                    "gradient_checkpointing": args.gradient_checkpointing,
+                    "bf16": args.bf16,
                 }.items() if v is not None}
                 train_cfg = TrainingConfig(**train_kwargs)
 

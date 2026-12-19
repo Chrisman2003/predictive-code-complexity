@@ -167,7 +167,7 @@ class LayerWiseProber:
         Returns:
             Initialized LayerWiseProber bound to the frozen backbone.
         """
-        dummy_train_cfg = TrainingConfig(fine_tuning="fullfreeze", head_type=probe_cfg.task_type)
+        dummy_train_cfg = TrainingConfig(fine_tune="fullfreeze", head_type=probe_cfg.task_type)
         arch = TransformerArchitecture(
             model_cfg=model_cfg,
             train_cfg=dummy_train_cfg,
