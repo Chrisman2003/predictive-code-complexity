@@ -55,7 +55,8 @@ accelerate estimate-memory "HuggingFace model path"
 predict-complexity predict \
   --train \
   --train-data data/Apache/NEWMESOS/train.json \
-  --val-data data/Apache/NEWMESOS/test.json \
+  --val-data data/Apache/NEWMESOS/val.json \
+  --test-data data/Apache/NEWMESOS/test.json \
   --model microsoft/codebert-base \
   --seed 0
 
@@ -66,7 +67,8 @@ predict-complexity predict \
 predict-complexity predict \
   --train \
   --train-data data/Apache/NEWMESOS/train.json \
-  --val-data data/Apache/NEWMESOS/test.json \
+  --val-data data/Apache/NEWMESOS/val.json \
+  --test-data data/Apache/NEWMESOS/test.json \
   --model microsoft/codebert-base \
   --gpus 4 \
   --distributed fsdp

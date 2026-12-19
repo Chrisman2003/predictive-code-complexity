@@ -12,12 +12,13 @@ from src.pipelines.transformer_pipeline.dataset import (
     run_extraction_pipeline,
     run_mining_pipeline,
 )
+from src.pipelines.transformer_pipeline.analytics import write_test_tables
 from src.pipelines.transformer_pipeline.inference import TransformerPredictor
-from src.pipelines.transformer_pipeline.models import save_weights
-from src.pipelines.transformer_pipeline.training import tune_and_fit, setup_distributed, cleanup_distributed, get_full_model_state_dict
+from src.pipelines.transformer_pipeline.training import tune_and_fit, setup_distributed, cleanup_distributed
 from src.pipelines.transformer_pipeline.training.distributed import select_gpus
+from src.pipelines.transformer_pipeline.validation import run_probing
 from src.pipelines.ranking_pipeline.pipeline import run_ranking_pipeline
-from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace, DistributedConfig
+from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace, DistributedConfig, ProbingConfig
 
 
 def print_metrics(title: str, m: Dict[str, float]) -> None:
@@ -127,7 +128,7 @@ def setup_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument("--train", action="store_true", help="Trigger the training pipeline")
     predict_parser.add_argument("--train-data", type=str, help="Path to training dataset (.json, .jsonl or .csv)")
     predict_parser.add_argument("--val-data", type=str, help="Path to validation dataset (.json, .jsonl or .csv)")
-    predict_parser.add_argument("--test-data", type=str, help="Optional held-out test set; evaluated ONCE after training")
+    predict_parser.add_argument("--test-data", type=str, help="Held-out test dataset (.json, .jsonl or .csv); required for --train and written to tables.md")
     predict_parser.add_argument("--tune", action="store_true", help="Run Optuna hyperparameter tuning before training (uses config.py boundaries)")
     predict_parser.add_argument("--tune-sampler", type=str, choices=["tpe", "grid"], help="Optuna search sampler ('tpe' Bayesian search or exhaustive 'grid' search)")
     predict_parser.add_argument("--n-trials", type=int, help="Number of Optuna trials when using the TPE sampler (ignored for grid search)")
@@ -135,7 +136,7 @@ def setup_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument("--tune-patience", type=int, help="Early-stopping patience per tuning trial")
     predict_parser.add_argument("--tune-pruner", action="store_const", const=True, default=None, help="Enable Optuna MedianPruner to abort underperforming trials early")
     predict_parser.add_argument("--tune-sqlite", action="store_const", const=True, default=None, help="Persist Optuna trials to a temporary SQLite DB for crash resumption (deleted after tuning finishes)")
-    predict_parser.add_argument("--weights", type=str, default="binaries/story_point_model.pt", help="Path to save/load model weights")
+    predict_parser.add_argument("--weights", type=str, default=None, help="Path to a trained checkpoint (e.g., results/<run>/checkpoints/best_model.pt) for --story or standalone --test-data")
     predict_parser.add_argument("--story", type=str, help="Single User Story text string to run inference on")
 
     # ---------------------------------------------------------
@@ -256,6 +257,36 @@ def setup_parser() -> argparse.ArgumentParser:
         "--out", 
         help="Optional: Path to save the updated dataset (defaults to overwriting --data)"
     )
+
+    # ==========================================
+    # 6. LAYER-WISE PROBING SUBCOMMAND
+    # ==========================================
+    probe_parser = subparsers.add_parser(
+        "probe",
+        help="Run single-pass layer-wise representation probing across all backbone layers",
+    )
+    probe_parser.add_argument("--train-data", type=str, required=True, help="Path to training dataset (.json, .jsonl or .csv)")
+    probe_parser.add_argument("--val-data", type=str, required=True, help="Path to validation dataset (.json, .jsonl or .csv)")
+    probe_parser.add_argument("--test-data", type=str, required=True, help="Path to test dataset (.json, .jsonl or .csv)")
+    probe_parser.add_argument("--model", type=str, default="microsoft/codebert-base", help="Pre-trained Transformer backbone (used when --weights is omitted)")
+    probe_parser.add_argument("--weights", type=str, default=None, help="Optional trained checkpoint path to probe instead of a fresh backbone")
+    probe_parser.add_argument("--backend", type=str, choices=["pytorch", "sklearn"], help="Probe head backend ('pytorch' linear heads or 'sklearn' logistic/linear regression)")
+    probe_parser.add_argument("--task-type", type=str, choices=["coral", "regression"], help="Probing task type (ordinal classification or continuous regression)")
+    probe_parser.add_argument("--pooling", type=str, choices=["cls", "eos", "mean", "max"], help="Parameter-free pooling over each layer's token representations")
+    probe_parser.add_argument("--regression-loss", type=str, choices=["huber", "mse", "mae"], help="Loss function used when --task-type regression")
+    probe_parser.add_argument("--huber-delta", type=float, help="Delta threshold for Huber regression loss")
+    probe_parser.add_argument("--target-transform", type=str, choices=["none", "log1p"], help="Target transform applied during regression probing")
+    probe_parser.add_argument("--batch-size", type=int, help="Batch size for single-pass feature extraction and PyTorch probing")
+    probe_parser.add_argument("--epochs", type=int, help="Maximum epochs per layer when --backend pytorch")
+    probe_parser.add_argument("--patience", type=int, help="Per-layer early-stopping patience when --backend pytorch")
+    probe_parser.add_argument("--lr", type=float, help="Learning rate for PyTorch linear probe heads")
+    probe_parser.add_argument("--weight-decay", type=float, help="Weight decay for PyTorch linear probe heads")
+    probe_parser.add_argument("--ridge-alpha", type=float, help="Ridge regularization alpha used when sklearn regression features are rank-deficient")
+    probe_parser.add_argument("--max-iter", type=int, help="Maximum solver iterations for sklearn LogisticRegression")
+    probe_parser.add_argument("--num-classes", type=int, help="Number of ordinal classes (story points)")
+    probe_parser.add_argument("--max-length", type=int, help="Max tokens per story")
+    probe_parser.add_argument("--seed", type=int, help="Random seed for reproducibility")
+    probe_parser.add_argument("--run-dir", type=str, help="Root output directory (artifacts saved under <run-dir>/probing/)")
     return parser
 
 
@@ -280,8 +311,8 @@ def main():
             prepare_gpus(args)
 
         if args.train:
-            if not args.train_data or not args.val_data:
-                print("[!] Error: --train-data and --val-data paths are required for training.")
+            if not args.train_data or not args.val_data or not args.test_data:
+                print("[!] Error: --train-data, --val-data, and --test-data paths are required for training.")
                 sys.exit(1)
                 
             # FIXED: Change args.resume to args.resume_path
@@ -311,6 +342,10 @@ def main():
                 if dist_ctx.is_main:
                     print(f"[*] Loading validation data from: {args.val_data}")
                 val_stories, val_points = load_dataset_file(args.val_data)
+
+                if dist_ctx.is_main:
+                    print(f"[*] Loading test data from: {args.test_data}")
+                test_stories, test_points = load_dataset_file(args.test_data)
 
                 # Create configs, using argparse values only if explicitly provided
                 model_kwargs = {k: v for k, v in {
@@ -390,13 +425,12 @@ def main():
                     tokenizer=tokenizer,
                     dist_cfg=dist_cfg,
                     dist_ctx=dist_ctx,
+                    test_stories=test_stories,
+                    test_points=test_points,
+                    test_data_path=args.test_data,
                 )
 
-                # Collectively gather full unsharded weights (required for FSDP2) before saving on rank 0
-                full_sd = get_full_model_state_dict(model, dist_ctx)
                 if dist_ctx.is_main:
-                    save_weights(model, weights_path, model_cfg, train_cfg, state_dict=full_sd)
-
                     print("================================================================================")
                     summary_msg = (
                         f"TRAINING COMPLETE | Best epoch: {metrics.get('best_epoch')} | "
@@ -406,29 +440,28 @@ def main():
                     if train_cfg.head_type == "coral":
                         summary_msg += f" | Val MAE (rank): {metrics.get('val_mae_rank', 0.0):.4f}"
                     print(summary_msg)
+                    print(f"Output dir: {model_cfg.run_dir}")
+                    print(f"Checkpoint: {metrics.get('best_model_path')}")
                     print("================================================================================")
 
-                    # Load unsharded weights on rank 0 so evaluation works identically for plain, DDP, and FSDP2
-                    predictor = TransformerPredictor.from_checkpoint(
-                        load_path=weights_path,
-                        device=dist_ctx.device,
-                        tokenizer=tokenizer,
-                    )
-                    print_metrics("VALIDATION", predictor.evaluate(val_stories, val_points, train_points))
-                    if args.test_data:
-                        print(f"[*] Loading test data from: {args.test_data}")
-                        test_stories, test_points = load_dataset_file(args.test_data)
-                        print_metrics("TEST", predictor.evaluate(test_stories, test_points, train_points))
+                    print_metrics("VALIDATION", metrics["validation_metrics"])
+                    print_metrics("TEST", metrics["test_metrics"])
             finally:
                 cleanup_distributed(dist_ctx)
 
         elif args.story:
+            if not weights_path:
+                print("[!] Error: --weights <path/to/best_model.pt> is required for inference or standalone evaluation.")
+                sys.exit(1)
             predictor = TransformerPredictor.from_checkpoint(weights_path)
             predicted_point = predictor.predict([args.story])[0]
             print(f"\n[+] Input Story: {args.story}")
             print(f"[+] Predicted Story Points: {predicted_point}\n")
 
         elif args.test_data:
+            if not weights_path:
+                print("[!] Error: --weights <path/to/best_model.pt> is required for inference or standalone evaluation.")
+                sys.exit(1)
             predictor = TransformerPredictor.from_checkpoint(weights_path)
             print(f"[*] Loading test data from: {args.test_data}")
             test_stories, test_points = load_dataset_file(args.test_data)
@@ -436,7 +469,12 @@ def main():
             if args.train_data:
                 print(f"[*] Loading reference training data from: {args.train_data}")
                 _, train_points = load_dataset_file(args.train_data)
-            print_metrics("TEST", predictor.evaluate(test_stories, test_points, train_points))
+            test_eval = predictor.evaluate(test_stories, test_points, train_points)
+            print_metrics("TEST", test_eval)
+            parent = os.path.dirname(os.path.abspath(weights_path))
+            if os.path.basename(parent) == "checkpoints":
+                run_dir = os.path.dirname(parent)
+                write_test_tables(run_dir, test_eval, predictor.model_cfg, predictor.train_cfg, args.test_data)
 
         else:
             print("[!] Error: Specify --train (with --train-data and --val-data), --story, or --test-data.")
@@ -454,6 +492,67 @@ def main():
 
     elif args.command == "mine":
         run_mining_pipeline(args)
+
+    elif args.command == "probe":
+        print(f"[*] Loading training data from: {args.train_data}")
+        train_stories, train_points = load_dataset_file(args.train_data)
+        print(f"[*] Loading validation data from: {args.val_data}")
+        val_stories, val_points = load_dataset_file(args.val_data)
+        print(f"[*] Loading test data from: {args.test_data}")
+        test_stories, test_points = load_dataset_file(args.test_data)
+
+        model_kwargs = {k: v for k, v in {
+            "model_name": args.model,
+            "max_length": args.max_length,
+            "num_classes": args.num_classes,
+            "seed": args.seed,
+            "run_dir": args.run_dir,
+        }.items() if v is not None}
+        model_cfg = ModelConfig(**model_kwargs)
+
+        probe_kwargs = {k: v for k, v in {
+            "backend": args.backend,
+            "task_type": args.task_type,
+            "pooling": args.pooling,
+            "regression_loss": args.regression_loss,
+            "huber_delta": args.huber_delta,
+            "target_transform": args.target_transform,
+            "batch_size": args.batch_size,
+            "epochs": args.epochs,
+            "patience": args.patience,
+            "lr": args.lr,
+            "weight_decay": args.weight_decay,
+            "ridge_alpha": args.ridge_alpha,
+            "max_iter": args.max_iter,
+        }.items() if v is not None}
+        probe_cfg = ProbingConfig(**probe_kwargs)
+
+        print("================================================================================")
+        source_label = args.weights if args.weights else args.model
+        print(f"STARTING LAYER-WISE PROBING | Source: {source_label} | Backend: {probe_cfg.backend} | Task: {probe_cfg.task_type}")
+        print("================================================================================")
+
+        res = run_probing(
+            train_stories=train_stories,
+            train_points=train_points,
+            val_stories=val_stories,
+            val_points=val_points,
+            model_cfg=model_cfg,
+            probe_cfg=probe_cfg,
+            test_stories=test_stories,
+            test_points=test_points,
+            weights_path=args.weights,
+            test_data_path=args.test_data,
+        )
+
+        test_by_layer = {row["layer"]: row for row in (res["test_layers"] or [])}
+        for row in res["validation_layers"]:
+            t_mae = test_by_layer.get(row["layer"], {}).get("mae", float("nan"))
+            print(f"Layer {row['layer']:>2} ({row['stage']:<10}) | Val Loss: {row['loss']:.4f} | Val MAE: {row['mae']:.4f} | Test MAE: {t_mae:.4f}")
+        print("================================================================================")
+        print(f"Best layer (val MAE): {res['best_layer_by_val_mae']} | Best layer (val loss): {res['best_layer_by_val_loss']}")
+        print(f"Probing output dir: {res['probing_dir']}")
+        print("================================================================================")
 
     else:
         parser.print_help()

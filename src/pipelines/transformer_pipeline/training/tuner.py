@@ -1,10 +1,12 @@
 import gc
+import glob
 import json
 import math
 import os
 from dataclasses import replace
 import optuna
 import torch
+from src.pipelines.transformer_pipeline.analytics.reporting import default_run_dir
 from src.pipelines.transformer_pipeline.dataset.dataset import build_tokenizer, make_dataset
 from src.pipelines.transformer_pipeline.training.trainer import TransformerTrainer, fit
 from src.pipelines.transformer_pipeline.training.distributed import broadcast_object
@@ -40,6 +42,8 @@ class HyperparameterTuner:
         self.model_config = model_config
         self.dist_cfg = dist_cfg
         self.dist_ctx = dist_ctx
+        self.output_dir = self.tuning_space.tuning_dir or self.base_model_cfg.run_dir or os.path.join("results", "tuning")
+        self.checkpoints_dir = os.path.join(self.output_dir, "checkpoints")
 
     def _suggest_params(self, trial, search_space):
         """Samples one hyperparameter configuration for the given Optuna trial.
@@ -108,7 +112,8 @@ class HyperparameterTuner:
         else:
             pruner = optuna.pruners.NopPruner()
 
-        os.makedirs(self.tuning_space.tuning_dir, exist_ok=True)
+        os.makedirs(self.output_dir, exist_ok=True)
+        os.makedirs(self.checkpoints_dir, exist_ok=True)
         if not self.tuning_space.use_sqlite:
             study = optuna.create_study(
                 study_name=self.tuning_space.study_name,
@@ -119,7 +124,7 @@ class HyperparameterTuner:
             return study, None, None
 
         db_filename = f"{self.tuning_space.study_name}_{sampler_name}_seed{current_seed}.db"
-        sqlite_path = os.path.join(self.tuning_space.tuning_dir, db_filename)
+        sqlite_path = os.path.join(self.checkpoints_dir, db_filename)
         storage = optuna.storages.RDBStorage(url=f"sqlite:///{os.path.abspath(sqlite_path)}")
         study = optuna.create_study(
             study_name=self.tuning_space.study_name,
@@ -178,7 +183,7 @@ class HyperparameterTuner:
             study: Completed Optuna study instance.
             current_seed: Deterministic seed used for the tuning run.
         """
-        summary_path = os.path.join(self.tuning_space.tuning_dir, "tuning_summary.json")
+        summary_path = os.path.join(self.output_dir, "tuning_summary.json")
         trials_data = [
             {
                 "number": t.number,
@@ -204,7 +209,7 @@ class HyperparameterTuner:
             "best_config": dict(study.best_params),
             "trials": trials_data,
         }
-        os.makedirs(self.tuning_space.tuning_dir, exist_ok=True)
+        os.makedirs(self.output_dir, exist_ok=True)
         with open(summary_path, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
         print(f"[*] Saved tuning summary to {summary_path}")
@@ -312,6 +317,9 @@ class HyperparameterTuner:
         self._write_summary(study, current_seed)
         if self.tuning_space.use_sqlite:
             self._cleanup_sqlite(storage, sqlite_path)
+        for stale_latest in glob.glob(os.path.join(self.checkpoints_dir, "checkpoint_latest*.pt")):
+            if os.path.exists(stale_latest):
+                os.remove(stale_latest)
 
         print(f"\n[+] FINAL WINNER: {best_config} (Loss: {best_score:.4f})")
         result = {"best_config": best_config, "best_val_loss": best_score}
@@ -336,7 +344,7 @@ class HyperparameterTuner:
         trial_model_cfg = replace(
             self.base_model_cfg,
             seed=current_seed,
-            run_dir=os.path.join(self.tuning_space.tuning_dir, f"{trial_id}_seed{current_seed}"),
+            run_dir=self.output_dir, # Share one rolling checkpoint_latest.pt across trials
             resume_path=None,
         )
         trial_train_cfg = replace(
@@ -358,6 +366,7 @@ class HyperparameterTuner:
                 dist_cfg=self.dist_cfg,
                 dist_ctx=self.dist_ctx,
                 epoch_callback=epoch_callback,
+                is_tuning_trial=True,
             )
             return metrics["best_val_loss"]
         finally:
@@ -382,11 +391,14 @@ def tune_and_fit(
     model_config=None,
     dist_cfg=None,
     dist_ctx=None,
+    test_stories=None,
+    test_points=None,
+    test_data_path=None,
 ):
     """Optionally runs Optuna hyperparameter tuning before training the final model.
 
     Updates the training configuration in place with the winning trial's parameters and then
-    performs a full training run using the configured schedule and patience.
+    performs a full training run using the same output directory under results/.
 
     Args:
         train_stories: Training user story texts.
@@ -402,6 +414,9 @@ def tune_and_fit(
         model_config: Optional Hugging Face backbone config override.
         dist_cfg: Optional distributed training configuration.
         dist_ctx: Optional active distributed runtime context.
+        test_stories: Optional held-out test story texts for tables.md reporting.
+        test_points: Optional held-out test story point labels for tables.md reporting.
+        test_data_path: Optional path string recorded in tables.md.
 
     Returns:
         Tuple of (trained_model, metrics_dict) from the final training run.
@@ -422,10 +437,16 @@ def tune_and_fit(
             model_config=model_config,
             dist_cfg=dist_cfg,
             dist_ctx=dist_ctx,
+            test_stories=test_stories,
+            test_points=test_points,
+            test_data_path=test_data_path,
         )
 
     if model_cfg.resume_path:
         raise ValueError("--resume cannot be combined with --tune.")
+
+    run_dir = model_cfg.run_dir or default_run_dir(model_cfg.model_name, model_cfg.seed)
+    model_cfg.run_dir = broadcast_object(run_dir, dist_ctx, src=0) # Share one results/ dir across tuning and final fit
 
     tok = tokenizer if tokenizer is not None else build_tokenizer(model_cfg.model_name)
     train_ds = make_dataset(train_stories, train_points, model_cfg, tokenizer=tok)
@@ -463,6 +484,9 @@ def tune_and_fit(
         model_config=model_config,
         dist_cfg=dist_cfg,
         dist_ctx=dist_ctx,
+        test_stories=test_stories,
+        test_points=test_points,
+        test_data_path=test_data_path,
     )
 
 

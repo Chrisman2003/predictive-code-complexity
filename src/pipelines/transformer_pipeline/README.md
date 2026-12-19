@@ -33,6 +33,13 @@ src/pipelines/transformer_pipeline/
   inference/
     __init__.py
     predictor.py            TransformerPredictor and standalone predict/predict_proba/evaluate helpers
+  analytics/
+    __init__.py
+    plotting.py             Headless Matplotlib epoch & probing curves (loss_curve.png, val_mae_curve.png, layer_*.png)
+    reporting.py            Run directory naming, run_config.json, probing_results.json, and Markdown tables.md
+  validation/
+    __init__.py
+    probing.py              Single-forward-pass layer-wise prober (PyTorch linear or sklearn logistic/linear/ridge)
 ```
 
 
@@ -68,16 +75,20 @@ Always read the model's MAE next to the baseline line. On small, noisy datasets,
 
 
 ## Outputs
+Every training or tuning run writes its artifacts into a single directory under `results/` (or `--run-dir`):
+
 | Path | Content |
 |---|---|
-| `binaries/runs/<model>_<time>_s<seed>/` (or `--run-dir`) | one folder per run |
-| `.../checkpoint_latest.pt` | model, optimizer, schedule position and best-epoch state, written after every epoch (for `--resume`) |
-| `.../best_model.pt` | weights of the best epoch |
-| `.../run_config.json` | hyperparameters, head settings and final metrics of the run |
-| `binaries/story_point_model.pt` (`--weights`) | final model for inference. It stores the architecture settings, scale, tokenizer name and max length, so it loads without extra flags |
-| `binaries/tuning/trial_*` | isolated checkpoints of each tuning trial |
+| `results/<model>/` | one folder per model (or `--run-dir`) |
+| `.../checkpoints/best_model.pt` | single final self-contained checkpoint (stores architecture, configs, scale, tokenizer name, max length) |
+| `.../checkpoints/checkpoint_latest_<timestamp>.pt` | rolling resume checkpoint written during tuning/training; **deleted automatically** when tuning or training completes cleanly |
+| `.../plots/loss_curve.png` | train vs. validation loss across epochs with best-epoch marker |
+| `.../plots/val_mae_curve.png` | validation story-point MAE (plus rank MAE for `coral`) across epochs with best-epoch marker |
+| `.../run_config.json` | hyperparameters, distributed settings, validation pass metrics, and per-epoch history |
+| `.../tuning_summary.json` | Optuna study summary and per-trial validation losses (when `--tune` is enabled) |
+| `.../tables.md` | held-out test set evaluation metrics and baseline comparisons formatted as Markdown tables |
 
-Checkpoints written before this refactor use a different head and cannot be loaded. Retrain to produce a new one.
+Checkpoints written before version 3 use an incompatible structure and cannot be loaded. Retrain to produce a new one.
 
 
 ## Hyperparameter tuning
@@ -87,9 +98,17 @@ Checkpoints written before this refactor use a different head and cannot be load
   - `grid`: Exhaustive Cartesian search (`GridSampler`) over all discrete candidate lists (`--n-trials` is ignored).
 - **Strategy-aware space:** `backbone_lr` is automatically omitted when `--strategy fullfreeze` is active.
 - **Pruning (`--tune-pruner`):** Enables Optuna's `MedianPruner` to report validation loss after each epoch and terminate unpromising trials early.
-- **Resumable SQLite storage (`--tune-sqlite`):** Persists trials to a temporary SQLite database under `binaries/tuning/` so an interrupted tuning run resumes from the last finished trial. On successful completion, `tuning_summary.json` is written and the temporary SQLite database is deleted automatically.
+- **Resumable SQLite storage (`--tune-sqlite`):** Persists trials to a temporary SQLite database under `<run_dir>/checkpoints/` so an interrupted tuning run resumes from the last finished trial. On successful completion, `tuning_summary.json` is written and the temporary SQLite database is deleted automatically.
 
-The winning configuration is applied to `TrainingConfig` and retrained with the full epoch and patience settings.
+During tuning, only a single rolling `checkpoints/checkpoint_latest.pt` is written (no per-trial folders or trial `best_model.pt` files). After tuning completes, the winning configuration is retrained with the full epoch and patience settings and only the final `checkpoints/best_model.pt` is kept.
+
+
+## Layer-wise probing
+`predict-complexity probe` evaluates how much complexity signal is linearly decodable at every layer (embedding layer `0` through top transformer block `L`) in a **single frozen forward pass**, detaching each hidden state before attaching independent linear probes:
+- **`--backend pytorch` (default):** Strictly linear `CoralHead` (ordinal) or `RegressionHead` (regression) trained jointly across all detached layers with independent per-layer early stopping.
+- **`--backend sklearn`:** `StandardScaler` + `LogisticRegression` (classification) or `StandardScaler` + `LinearRegression` (with automatic `Ridge` fallback when features are rank-deficient).
+- Works on both pretrained backbones (`--model`) and saved checkpoints (`--weights`).
+- Writes artifacts under `results/<model>/probing/` (`probing_results.json` with validation pass metrics, `tables.md` with per-layer test pass metrics, and `plots/layer_mae_curve.png` / `plots/layer_loss_curve.png`).
 
 
 

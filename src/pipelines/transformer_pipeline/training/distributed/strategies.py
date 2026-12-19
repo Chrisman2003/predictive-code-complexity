@@ -161,12 +161,16 @@ def load_full_model_state_dict(model, path, ctx):
     """
     barrier(ctx)
     if ctx.is_distributed and ctx.strategy == "fsdp":
-        state_dict = torch.load(path, map_location="cpu") if ctx.is_main else {}
+        loaded = torch.load(path, map_location="cpu") if ctx.is_main else {}
+        if isinstance(loaded, dict) and "model_state_dict" in loaded:
+            loaded = loaded["model_state_dict"]
         opts = StateDictOptions(full_state_dict=True, broadcast_from_rank0=True, strict=_is_strict(model))
-        set_model_state_dict(model, state_dict, options=opts)
+        set_model_state_dict(model, loaded, options=opts)
         return
-    state_dict = torch.load(path, map_location=ctx.device)
-    unwrap_model(model).load_state_dict(state_dict, strict=_is_strict(model))
+    loaded = torch.load(path, map_location=ctx.device)
+    if isinstance(loaded, dict) and "model_state_dict" in loaded:
+        loaded = loaded["model_state_dict"]
+    unwrap_model(model).load_state_dict(loaded, strict=_is_strict(model))
 
 
 def load_full_checkpoint(model, optimizer, path, ctx):

@@ -24,6 +24,7 @@ dependencies = [
 	"peft>=0.14",            # LoRA / QLoRA adapters
 	"bitsandbytes>=0.43",    # QLoRA 4-bit quantization (CUDA)
 	"optuna>=3.6",           # Hyperparameter optimization (TPE / Grid)
+	"matplotlib>=3.7",       # Training curves and analytics plots
 ]
 
 [project.optional-dependencies]

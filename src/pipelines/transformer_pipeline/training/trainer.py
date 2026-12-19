@@ -1,81 +1,58 @@
-import json
+import glob
 import math
 import os
 import random
-import re
 import time
-from dataclasses import asdict
 import numpy as np
 import torch
 from typing import Any, Dict, List, Optional, Tuple
 from torch.utils.data import DataLoader
 from transformers import PretrainedConfig, PreTrainedTokenizerBase
 from tqdm.auto import tqdm
+from src.pipelines.transformer_pipeline.analytics.plotting import save_training_plots
+from src.pipelines.transformer_pipeline.analytics.reporting import default_run_dir, write_run_config, write_test_tables
 from src.pipelines.transformer_pipeline.dataset.collation import OrdinalDataCollator
 from src.pipelines.transformer_pipeline.dataset.dataset import build_tokenizer, make_dataset
+from src.pipelines.transformer_pipeline.inference.predictor import TransformerPredictor
 from src.pipelines.transformer_pipeline.models.architecture import TransformerArchitecture
+from src.pipelines.transformer_pipeline.models.checkpoint import save_weights
 from src.pipelines.transformer_pipeline.models.heads import transform_targets, invert_targets
 from src.pipelines.transformer_pipeline.training.losses import build_loss_fn
 from src.pipelines.transformer_pipeline.training.distributed import DistributedContext, setup_distributed, barrier, all_reduce_sum, gather_tensor, broadcast_object, wrap_model, unwrap_model, build_distributed_samplers, get_full_model_state_dict, get_full_state_dicts, load_full_model_state_dict, load_full_checkpoint
 from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, DistributedConfig
 
 
-def default_run_dir(model_name: str, seed: int) -> str:
-    """Generates a unique, filesystem-safe directory path for saving run artifacts.
-
-    Sanitizes the Hugging Face model identifier by replacing special characters (like slashes) with
-    hyphens, then appends a readable timestamp and the explicit random seed so repeated or
-    concurrent training runs do not overwrite each other's checkpoints or logs.
+def _remove_latest_checkpoints(checkpoint_dir, keep_path=None):
+    """Deletes rolling timestamped latest checkpoints in the checkpoint directory.
 
     Args:
-        model_name (str): Hugging Face model identifier (e.g., 'microsoft/codebert-base').
-        seed (int): Random seed used for this specific training run.
+        checkpoint_dir: Directory containing checkpoint files.
+        keep_path: Optional path to preserve when replacing an older rolling checkpoint.
+    """
+    if not checkpoint_dir:
+        return
+    for path in glob.glob(os.path.join(checkpoint_dir, "checkpoint_latest*.pt")):
+        if keep_path is not None and os.path.abspath(path) == os.path.abspath(keep_path):
+            continue
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def _resolve_run_dir(model_cfg):
+    """Determines the run output directory from explicit config, resume checkpoint, or default naming.
+
+    Args:
+        model_cfg: Model configuration carrying optional run_dir and resume_path fields.
 
     Returns:
-        str: Formatted relative path for the output directory
-            (e.g., 'binaries/runs/microsoft-codebert-base_2026-10-12_09.17.00_seed42').
+        Filesystem path for the run's root output directory.
     """
-    slug = re.sub(r"[^A-Za-z0-9]+", "-", model_name).strip("-")
-    timestamp = time.strftime("%Y-%m-%d_%H.%M.%S")
-    return os.path.join("binaries", "runs", f"{slug}_{timestamp}_seed{seed}")
-
-
-def write_run_config(
-    run_dir: str,
-    model: TransformerArchitecture,
-    model_cfg: ModelConfig,
-    train_cfg: TrainingConfig,
-    metrics: Dict[str, Any],
-    dist_cfg=None,
-) -> None:
-    """Serializes the complete training configuration and final metrics to a JSON file.
-
-    Captures model architecture identifiers, preprocessing parameters, training hyperparameters,
-    and resulting validation metrics into `run_config.json` within `run_dir` to ensure every
-    experiment is documented and reproducible.
-
-    Args:
-        run_dir (str): Directory path where `run_config.json` will be saved.
-        model (TransformerArchitecture): Trained model instance.
-        model_cfg (ModelConfig): Model and execution configuration dataclass.
-        train_cfg (TrainingConfig): Training hyperparameters dataclass.
-        metrics (Dict[str, Any]): Best-epoch validation metrics dictionary.
-        dist_cfg: Optional distributed training configuration dataclass.
-    """
-    os.makedirs(run_dir, exist_ok=True)
-    base_model = unwrap_model(model)
-    record = {
-        "model_name": model_cfg.model_name,
-        "head_type": base_model.head_type,
-        "pooling": base_model.pooling,
-        "max_length": model_cfg.max_length,
-        "scale": sorted(model_cfg.scale),
-        "hyperparameters": {**asdict(model_cfg), **asdict(train_cfg)},
-        "distributed": asdict(dist_cfg) if dist_cfg is not None else asdict(DistributedConfig()),
-        "metrics": metrics,
-    }
-    with open(os.path.join(run_dir, "run_config.json"), "w", encoding="utf-8") as f:
-        json.dump(record, f, indent=2)
+    if model_cfg.run_dir:
+        return model_cfg.run_dir
+    if model_cfg.resume_path:
+        parent = os.path.dirname(os.path.abspath(model_cfg.resume_path))
+        return os.path.dirname(parent) if os.path.basename(parent) == "checkpoints" else parent
+    return default_run_dir(model_cfg.model_name, model_cfg.seed)
 
 
 class EarlyStopping:
@@ -141,6 +118,7 @@ class TransformerTrainer:
         train_cfg: TrainingConfig,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
         dist_ctx=None,
+        is_tuning_trial=False,
     ):
         self.dist_ctx = dist_ctx if dist_ctx is not None else DistributedContext(device=device)
         self.device = self.dist_ctx.device
@@ -148,7 +126,11 @@ class TransformerTrainer:
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.optimizer = optimizer
-        self.checkpoint_dir = model_cfg.run_dir  # Mapped from ModelConfig
+        self.model_cfg = model_cfg
+        self.train_cfg = train_cfg
+        self.is_tuning_trial = is_tuning_trial
+        self.run_dir = model_cfg.run_dir
+        self.checkpoint_dir = os.path.join(model_cfg.run_dir, "checkpoints") if model_cfg.run_dir else None
         # Hyperparameters mapped from TrainingConfig
         self.epochs = train_cfg.epochs
         self.head_type = train_cfg.head_type
@@ -178,6 +160,7 @@ class TransformerTrainer:
         self.best_val_mae_points = float("inf")
         self.best_val_mae_rank = float("inf")
         self.best_epoch = -1
+        self.history = []
 
     # -------------------------------------------------------------- schedule
     def _is_frozen_epoch(self, epoch: int) -> bool:
@@ -393,6 +376,7 @@ class TransformerTrainer:
         self.best_epoch = meta.get("best_epoch", -1)
         self.early_stopping.best_loss = self.best_val_loss
         self.early_stopping.counter = meta.get("early_stopping_counter", 0)
+        self.history = list(meta.get("history", []))
 
         resumed_epoch = meta["epoch"] + 1
         if self.dist_ctx.is_main:
@@ -422,9 +406,13 @@ class TransformerTrainer:
                 "best_val_mae_rank": self.best_val_mae_rank,
                 "best_epoch": self.best_epoch,
                 "early_stopping_counter": self.early_stopping.counter,
+                "history": list(self.history),
                 "model_config": get_cfg() if get_cfg else None,
             }
-            torch.save(checkpoint, os.path.join(self.checkpoint_dir, "checkpoint_latest.pt"))
+            timestamp = time.strftime("%Y-%m-%d_%H.%M.%S")
+            latest_path = os.path.join(self.checkpoint_dir, f"checkpoint_latest_{timestamp}.pt")
+            torch.save(checkpoint, latest_path)
+            _remove_latest_checkpoints(self.checkpoint_dir, keep_path=latest_path)
         barrier(self.dist_ctx)
 
     # ----------------------------------------------------------------- train
@@ -503,6 +491,15 @@ class TransformerTrainer:
 
             train_loss = all_reduce_sum(train_loss, self.dist_ctx) / max(1.0, all_reduce_sum(local_samples, self.dist_ctx))
             val = self.evaluate(self.val_loader)
+            self.history.append({
+                "epoch": epoch + 1,
+                "train_loss": float(train_loss),
+                "val_loss": float(val["loss"]),
+                "val_mae_points": float(val["mae_points"]),
+                "val_mae_rank": float(val["mae_rank"]) if self.head_type == "coral" else None,
+                "val_pred_pts_std": float(val["pred_pts_std"]),
+                "val_pred_rank_std": float(val["pred_rank_std"]) if self.head_type == "coral" else None,
+            })
             if self.dist_ctx.is_main:
                 if self.head_type == "coral":
                     tqdm.write(
@@ -518,17 +515,19 @@ class TransformerTrainer:
 
             if epoch_callback is not None:
                 epoch_callback(epoch, val["loss"])
-        
+
             if val["loss"] < self.best_val_loss:
                 self.best_val_loss = val["loss"]
                 self.best_val_mae_points = val["mae_points"]
                 self.best_val_mae_rank = val["mae_rank"]
                 self.best_epoch = epoch
-                best_sd = get_full_model_state_dict(self.model, self.dist_ctx)
-                if self.dist_ctx.is_main:
-                    torch.save(best_sd, os.path.join(self.checkpoint_dir, "best_model.pt"))
-                    tqdm.write("    └─ [*] New best model saved!")
-                barrier(self.dist_ctx)
+                if not self.is_tuning_trial:
+                    best_sd = get_full_model_state_dict(self.model, self.dist_ctx)
+                    if self.dist_ctx.is_main:
+                        best_path = os.path.join(self.checkpoint_dir, "best_model.pt")
+                        save_weights(unwrap_model(self.model), best_path, self.model_cfg, self.train_cfg, state_dict=best_sd)
+                        tqdm.write("    └─ [*] New best model saved!")
+                    barrier(self.dist_ctx)
 
             stop = self.early_stopping.check(val["loss"])
             self._save_latest(epoch, val)  # after early_stopping.check so the counter is current
@@ -538,19 +537,29 @@ class TransformerTrainer:
                     print(f"Early stopping triggered at Epoch {epoch + 1}")
                 break
 
-        # Ship the BEST epoch, not the last one.
-        best_path = os.path.join(self.checkpoint_dir, "best_model.pt")
-        best_exists = broadcast_object(os.path.exists(best_path), self.dist_ctx, src=0)
-        if best_exists:
+        # Ship the BEST epoch, not the last one, and remove the rolling resume checkpoint on clean finish.
+        if not self.is_tuning_trial:
+            best_path = os.path.join(self.checkpoint_dir, "best_model.pt")
+            best_exists = broadcast_object(os.path.exists(best_path), self.dist_ctx, src=0)
+            if not best_exists:
+                fallback_sd = get_full_model_state_dict(self.model, self.dist_ctx)
+                if self.dist_ctx.is_main:
+                    save_weights(unwrap_model(self.model), best_path, self.model_cfg, self.train_cfg, state_dict=fallback_sd)
+                barrier(self.dist_ctx)
             load_full_model_state_dict(self.model, best_path, self.dist_ctx)
             if self.dist_ctx.is_main:
                 print(f"[+] Restored best weights (epoch {self.best_epoch + 1}) from {best_path}")
+
+        if self.dist_ctx.is_main:
+            _remove_latest_checkpoints(self.checkpoint_dir)
+        barrier(self.dist_ctx)
 
         return {
             "best_val_loss": self.best_val_loss,
             "val_mae": self.best_val_mae_points,   # NOTE: now story points, was ranks
             "val_mae_rank": self.best_val_mae_rank,
             "best_epoch": self.best_epoch + 1,     # 1-based
+            "history": list(self.history),
         }
 
     # ----------------------------------------------------------------- runner  
@@ -581,6 +590,7 @@ class TransformerTrainer:
         dist_cfg=None,
         dist_ctx=None,
         epoch_callback=None,
+        is_tuning_trial=False,
     ) -> Tuple[TransformerArchitecture, Dict[str, Any]]:
         """Orchestrates the complete initialization and execution of the training pipeline.
 
@@ -599,8 +609,7 @@ class TransformerTrainer:
         active_ctx = dist_ctx if dist_ctx is not None else setup_distributed(active_dist_cfg)
 
         TransformerTrainer.set_seed(model_cfg.seed)
-        run_dir = model_cfg.run_dir or default_run_dir(model_cfg.model_name, model_cfg.seed)
-        model_cfg.run_dir = broadcast_object(run_dir, active_ctx, src=0)  # Sync timestamped dir across ranks
+        model_cfg.run_dir = broadcast_object(_resolve_run_dir(model_cfg), active_ctx, src=0)  # Sync run dir across ranks
 
         collate = OrdinalDataCollator(tokenizer=train_ds.tokenizer) # Reproducibility
         generator = torch.Generator() # Random Number Generator
@@ -647,6 +656,7 @@ class TransformerTrainer:
             train_cfg=train_cfg,
             device=active_ctx.device,
             dist_ctx=active_ctx,
+            is_tuning_trial=is_tuning_trial,
         )
 
         metrics = trainer.train(resume_path=model_cfg.resume_path, epoch_callback=epoch_callback)
@@ -665,13 +675,16 @@ def fit(
     model_config: Optional[PretrainedConfig] = None,
     dist_cfg=None,
     dist_ctx=None,
+    test_stories=None,
+    test_points=None,
+    test_data_path=None,
 ) -> Tuple[TransformerArchitecture, Dict[str, Any]]:
-    """Executes the direct training process with explicit manual hyperparameters.
+    """Executes the direct training process and writes all run artifacts under results/.
 
-    Bypasses automated hyperparameter search to train the model using explicitly provided
-    configuration values. Converts raw text and point lists into PyTorch datasets, resolves the
-    artifact directory, invokes `TransformerTrainer.run_training`, sets the model to eval mode,
-    and serializes `run_config.json` to disk.
+    Converts raw text and point lists into PyTorch datasets, resolves the run directory, runs
+    training keeping only the best self-contained checkpoint on completion, generates epoch
+    curves, writes validation metrics and configs to run_config.json, and writes test pass
+    metrics to tables.md when test data is supplied.
 
     Args:
         train_stories (List[str]): Training user story texts.
@@ -686,10 +699,13 @@ def fit(
         model_config (Optional[PretrainedConfig], optional): Optional backbone config override.
         dist_cfg: Optional DistributedConfig for DDP or FSDP2 execution.
         dist_ctx: Optional pre-initialized DistributedContext.
+        test_stories: Optional held-out test story texts for tables.md reporting.
+        test_points: Optional held-out test story point labels for tables.md reporting.
+        test_data_path: Optional path string recorded in tables.md.
 
     Returns:
         Tuple[TransformerArchitecture, Dict[str, Any]]: Trained model in eval mode and best-epoch
-            validation metrics including `run_dir`.
+            validation metrics including `run_dir`, `best_model_path`, and evaluation summaries.
     """
     active_dist_cfg = dist_cfg if dist_cfg is not None else DistributedConfig()
     active_ctx = dist_ctx if dist_ctx is not None else setup_distributed(active_dist_cfg)
@@ -697,8 +713,7 @@ def fit(
     tok = tokenizer if tokenizer is not None else build_tokenizer(model_cfg.model_name)
     train_ds = make_dataset(train_stories, train_points, model_cfg, tokenizer=tok)
     val_ds = make_dataset(val_stories, val_points, model_cfg, tokenizer=tok)
-    run_dir = model_cfg.run_dir or default_run_dir(model_cfg.model_name, model_cfg.seed)
-    model_cfg.run_dir = broadcast_object(run_dir, active_ctx, src=0)
+    model_cfg.run_dir = broadcast_object(_resolve_run_dir(model_cfg), active_ctx, src=0)
 
     model, metrics = TransformerTrainer.run_training(
         model_cfg=model_cfg,
@@ -711,17 +726,57 @@ def fit(
         dist_ctx=active_ctx,
     )
     model.eval()
+    best_model_path = os.path.join(model_cfg.run_dir, "checkpoints", "best_model.pt")
     metrics["run_dir"] = model_cfg.run_dir
+    metrics["best_model_path"] = best_model_path
 
     if active_ctx.is_main:
+        base_model = unwrap_model(model)
+        history = metrics.get("history", [])
+        save_training_plots(
+            history=history,
+            head_type=base_model.head_type,
+            best_epoch=metrics.get("best_epoch", 1),
+            plots_dir=os.path.join(model_cfg.run_dir, "plots"),
+        )
+
+        predictor = TransformerPredictor.from_checkpoint(
+            load_path=best_model_path,
+            device=active_ctx.device,
+            tokenizer=tok,
+            model_config=model_config,
+        )
+        val_eval = predictor.evaluate(val_stories, val_points, train_points)
+        metrics["validation_metrics"] = val_eval
+
+        trainer_summary = {
+            k: v for k, v in metrics.items()
+            if k not in ("history", "validation_metrics", "test_metrics")
+        }
         write_run_config(
             run_dir=model_cfg.run_dir,
-            model=model,
             model_cfg=model_cfg,
             train_cfg=train_cfg,
-            metrics=metrics,
+            head_type=base_model.head_type,
+            pooling=base_model.pooling,
+            trainer_metrics=trainer_summary,
+            val_metrics=val_eval,
+            history=history,
             dist_cfg=active_dist_cfg,
         )
+
+        if test_stories is not None and test_points is not None:
+            test_eval = predictor.evaluate(test_stories, test_points, train_points)
+            metrics["test_metrics"] = test_eval
+            write_test_tables(
+                run_dir=model_cfg.run_dir,
+                test_metrics=test_eval,
+                model_cfg=model_cfg,
+                train_cfg=train_cfg,
+                test_data_path=test_data_path,
+            )
+
+    barrier(active_ctx)
     return model, metrics
 
 
