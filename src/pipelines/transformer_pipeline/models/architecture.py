@@ -3,7 +3,7 @@ import torch.nn as nn
 from transformers import AutoModel, AutoConfig, PretrainedConfig
 from typing import List, Dict, Any, Optional
 from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig
-from src.pipelines.transformer_pipeline.models.adapters import is_adapter_strategy, is_adapter_param, load_pretrained_backbone, add_lora_adapters
+from src.pipelines.transformer_pipeline.models.adapters import is_adapter_fine_tuning, is_adapter_param, load_pretrained_backbone, add_lora_adapters
 from src.pipelines.transformer_pipeline.models.heads import build_mlp_head
 from src.pipelines.transformer_pipeline.models.pooling import SequencePooler
 
@@ -45,13 +45,13 @@ class TransformerArchitecture(nn.Module):
         self.backbone_lr = train_cfg.backbone_lr
         self.head_lr = train_cfg.head_lr
         self.llrd_factor = train_cfg.llrd_factor
-        self.strategy = train_cfg.strategy
+        self.fine_tuning = train_cfg.fine_tuning
         self.unfreeze_layers_from = train_cfg.unfreeze_layers_from
         self.head_type = train_cfg.head_type
         self.target_transform = train_cfg.target_transform
 
         if pretrained and config is None:
-            self.backbone = load_pretrained_backbone(self.model_name, self.config, self.strategy)
+            self.backbone = load_pretrained_backbone(self.model_name, self.config, self.fine_tuning)
         else:  # random init: used when restoring a full checkpoint and in offline tests
             self.backbone = AutoModel.from_config(self.config)
         if self.uses_adapters:
@@ -72,7 +72,7 @@ class TransformerArchitecture(nn.Module):
     @property
     def uses_adapters(self):
         """True when the backbone stays frozen and only LoRA / QLoRA adapters are trained."""
-        return is_adapter_strategy(self.strategy)
+        return is_adapter_fine_tuning(self.fine_tuning)
 
     def trim_state_dict(self, state_dict):
         """Reduces a full state dictionary to the weights that must be saved for this model.
@@ -198,13 +198,13 @@ class TransformerArchitecture(nn.Module):
             frozen (bool, optional): Locks the whole backbone (adapters included) regardless of strategy, so only
                 pooler and head train. Used for the initial head-only warmup epochs. Defaults to False.
         """
-        if frozen or self.strategy == "fullfreeze":
+        if frozen or self.fine_tuning == "fullfreeze":
             for param in self.backbone.parameters():
                 param.requires_grad = False
         elif self.uses_adapters:
             for name, param in self.backbone.named_parameters():
                 param.requires_grad = is_adapter_param(name)
-        elif self.strategy == "partialfreeze":
+        elif self.fine_tuning == "partialfreeze":
             blocks = self._get_blocks() # Get the transformer blocks
             block_ids = {id(p) for blk in blocks for p in blk.parameters()} # Collect parameter IDs of all blocks
             # Freeze/unfreeze transformer non-block parameters: Token Embeddings, Position Embeddings, Poolers.
@@ -215,7 +215,7 @@ class TransformerArchitecture(nn.Module):
             for idx, blk in enumerate(blocks):
                 for p in blk.parameters():
                     p.requires_grad = idx >= self.unfreeze_layers_from # Freeze bottom layers, unfreeze top layers
-        elif self.strategy == "unfreeze":
+        elif self.fine_tuning == "unfreeze":
             for param in self.backbone.parameters():
                 param.requires_grad = True
 

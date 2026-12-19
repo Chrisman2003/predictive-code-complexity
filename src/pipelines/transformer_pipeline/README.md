@@ -96,7 +96,7 @@ Checkpoints written before version 3 use an incompatible structure and cannot be
 - **Sampler (`--tune-sampler {tpe,grid}`, default `tpe`):**
   - `tpe`: Bayesian search (`TPESampler`) over continuous `[min, max]` ranges for float hyperparameters (log-scale for learning rates and weight decay, linear for dropout) and categorical choices for integer parameters (`mlp_head_width`, `batch_size`), running for `--n-trials` trials.
   - `grid`: Exhaustive Cartesian search (`GridSampler`) over all discrete candidate lists (`--n-trials` is ignored).
-- **Strategy-aware space:** `backbone_lr` is automatically omitted when `--strategy fullfreeze` is active.
+- **Fine-tuning-aware space:** `backbone_lr` is automatically omitted when `--fine-tuning fullfreeze` is active.
 - **Pruning (`--tune-pruner`):** Enables Optuna's `MedianPruner` to report validation loss after each epoch and terminate unpromising trials early.
 - **Resumable SQLite storage (`--tune-sqlite`):** Persists trials to a temporary SQLite database under `<run_dir>/checkpoints/` so an interrupted tuning run resumes from the last finished trial. On successful completion, `tuning_summary.json` is written and the temporary SQLite database is deleted automatically.
 

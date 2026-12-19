@@ -20,7 +20,7 @@ class ModelConfig:
 class TrainingConfig:
     """All tunable hyperparameters and execution configurations."""
     # Structural Hyperparameters
-    strategy: Literal["fullfreeze", "partialfreeze", "unfreeze", "lora", "qlora"] = "fullfreeze"
+    fine_tuning: Literal["fullfreeze", "partialfreeze", "unfreeze", "lora", "qlora"] = "fullfreeze"
     pooling: Literal["cls", "eos", "mean", "max", "self-attentive"] = "self-attentive"
     activation_fn: Literal["gelu", "relu", "silu"] = "gelu"
     optimizer_type: Literal["adamw", "adam"] = "adamw"
@@ -43,7 +43,7 @@ class TrainingConfig:
     llrd_factor: float = 0.9
     unfreeze_layers_from: int = 8
 
-    # LoRA / QLoRA Hyperparameters (only used by strategy "lora" / "qlora"; adapters train with backbone_lr)
+    # LoRA / QLoRA Hyperparameters (only used by fine_tuning "lora" / "qlora"; adapters train with backbone_lr)
     lora_r: int = 16
     lora_alpha: int = 32
     lora_dropout: float = 0.05
@@ -84,11 +84,11 @@ class TuningSearchSpace:
     tuning_dir: Optional[str] = None
     study_name: str = "transformer_tuning"
 
-    def get_search_space(self, strategy=None):
-        """Extracts the active hyperparameter search space for the given freezing strategy.
+    def get_search_space(self, fine_tuning=None):
+        """Extracts the active hyperparameter search space for the given fine-tuning mode.
 
         Args:
-            strategy: Optional backbone freezing strategy; omits backbone_lr when set to 'fullfreeze'.
+            fine_tuning: Optional fine-tuning mode; omits backbone_lr when set to 'fullfreeze'.
 
         Returns:
             Dictionary mapping active hyperparameter names to their candidate value lists.
@@ -101,7 +101,7 @@ class TuningSearchSpace:
             "mlp_head_width": self.mlp_head_width,
             "batch_size": self.batch_size,
         }
-        if strategy == "fullfreeze":
+        if fine_tuning == "fullfreeze":
             space.pop("backbone_lr")
         return space
 

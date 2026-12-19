@@ -176,10 +176,10 @@ def setup_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument("--weight-decay", type=float, help="Weight decay for optimizer")
     
     # Freezing Strategy
-    predict_parser.add_argument("--strategy", type=str, choices=["fullfreeze", "partialfreeze", "unfreeze", "lora", "qlora"], help="Freezing strategy (lora/qlora: frozen backbone + trainable low-rank adapters; qlora loads the backbone in 4-bit)")
+    predict_parser.add_argument("--fine-tuning", type=str, choices=["fullfreeze", "partialfreeze", "unfreeze", "lora", "qlora"], help="Fine-tuning mode (lora/qlora: frozen backbone + trainable low-rank adapters; qlora loads the backbone in 4-bit)")
     predict_parser.add_argument("--unfreeze-layers-from", type=int, help="Layer index to unfreeze from (for partialfreeze)")
 
-    # LoRA / QLoRA (only used with --strategy lora/qlora; adapters train with --backbone-lr, typically 1e-4 to 2e-4)
+    # LoRA / QLoRA (only used with --fine-tuning lora/qlora; adapters train with --backbone-lr, typically 1e-4 to 2e-4)
     predict_parser.add_argument("--lora-r", type=int, help="Rank of the LoRA update matrices")
     predict_parser.add_argument("--lora-alpha", type=int, help="LoRA scaling factor (effective scale = alpha / r)")
     predict_parser.add_argument("--lora-dropout", type=float, help="Dropout applied to the LoRA adapter inputs")
@@ -320,8 +320,8 @@ def main():
                 print("[!] Error: --resume-path cannot be combined with --tune.")
                 sys.exit(1)
 
-            if args.strategy == "qlora" and args.distributed == "fsdp":
-                print("[!] Error: --strategy qlora cannot be combined with --distributed fsdp; use --distributed ddp.")
+            if args.fine_tuning == "qlora" and args.distributed == "fsdp":
+                print("[!] Error: --fine-tuning qlora cannot be combined with --distributed fsdp; use --distributed ddp.")
                 sys.exit(1)
 
             if args.gpus > 1 and not _in_torchrun_worker():
@@ -377,7 +377,7 @@ def main():
                     "head_lr": args.head_lr, 
                     "llrd_factor": args.llrd_factor,
                     "weight_decay": args.weight_decay, 
-                    "strategy": args.strategy,
+                    "fine_tuning": args.fine_tuning,
                     "unfreeze_layers_from": args.unfreeze_layers_from,
                     "lora_r": args.lora_r,
                     "lora_alpha": args.lora_alpha,
