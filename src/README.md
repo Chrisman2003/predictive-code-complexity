@@ -13,18 +13,17 @@ Examples for Complexity Metrics (Interpretable):
 - Token Count <-- Objective (Algorithm-Labelled)
 
 
-## Dataloader: ##
+## Dataloader / Ingestion: ##
 Responsibility: Executes Repository level ETL & Data Ingestion
---> It serves as a Data Producer for the rest of all Consumer Model Pipelines
+--> The ingestion code now lives in `src/models/transformer_pipeline/dataset/ingestion.py`.
+--> It serves as a Data Producer for the rest of all Consumer Model Pipelines:
+1. Central path configurations & benchmark registry
+2. Automated Git cloner/updater
+3. Code parser (SLOC, Cyclomatic, LOC mining)
+4. Benchmark dataset builder & Jira/GitHub issue extractor
 
-Structure:
-1. config.py:           Central path configurations & benchmark registry
-2. fetch_repos.py:      Automated Git cloner/updater
-3. static_analysers.py: Code parser (SLOC, Cyclomatic, Halstead)
-4. build_dataset.py:    Pipeline orchestrator outputting data/processed/
-
-Currently the Dataloader pipeline performs the following 3 Tasks:
-1. Data-loading: loading Git input sfiles
+Currently the ingestion pipeline performs the following 3 Tasks:
+1. Data-loading: loading Git input files and issue records
 2. Data-cleaning: TODO
 3. Data-labelling: running static analyzers on input files and storing metrics in JSON
 

@@ -1,0 +1,123 @@
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass
+from typing import Dict, List, Optional
+
+
+# A GPU counts as idle when it runs no compute processes, its utilization is below this
+# percentage, and less than this fraction of its memory is in use.
+IDLE_UTILIZATION_PCT = 10
+IDLE_MEMORY_FRACTION = 0.05
+
+
+@dataclass
+class GpuStatus:
+    """Snapshot of one GPU's load as reported by nvidia-smi."""
+    index: int
+    uuid: str
+    name: str
+    memory_used_mib: int
+    memory_total_mib: int
+    utilization_pct: int
+    num_processes: int
+
+    @property
+    def memory_fraction(self) -> float:
+        return self.memory_used_mib / self.memory_total_mib if self.memory_total_mib else 1.0
+
+    @property
+    def is_idle(self) -> bool:
+        return (
+            self.num_processes == 0
+            and self.utilization_pct < IDLE_UTILIZATION_PCT
+            and self.memory_fraction < IDLE_MEMORY_FRACTION
+        )
+
+
+def _nvidia_smi(args: List[str]) -> Optional[List[List[str]]]:
+    """Runs an nvidia-smi CSV query and returns its rows, or None when nvidia-smi is unavailable."""
+    if shutil.which("nvidia-smi") is None:
+        return None
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", *args, "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, check=True, timeout=15,
+        ).stdout
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return [[field.strip() for field in line.split(",")] for line in out.splitlines() if line.strip()]
+
+
+def _to_int(value: str) -> int:
+    """Parses an nvidia-smi numeric field, mapping '[N/A]' and similar to 0."""
+    try:
+        return int(float(value))
+    except ValueError:
+        return 0
+
+
+def query_gpus() -> Optional[List[GpuStatus]]:
+    """Returns the load of every GPU on this node, or None if nvidia-smi cannot be queried."""
+    rows = _nvidia_smi(["--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu"])
+    if rows is None:
+        return None
+
+    procs: Dict[str, int] = {}
+    for row in _nvidia_smi(["--query-compute-apps=gpu_uuid,pid"]) or []:
+        if row and row[0]:
+            procs[row[0]] = procs.get(row[0], 0) + 1
+
+    gpus = []
+    for index, uuid, name, mem_used, mem_total, util in (r for r in rows if len(r) == 6):
+        gpus.append(GpuStatus(
+            index=_to_int(index),
+            uuid=uuid,
+            name=name,
+            memory_used_mib=_to_int(mem_used),
+            memory_total_mib=_to_int(mem_total),
+            utilization_pct=_to_int(util),
+            num_processes=procs.get(uuid, 0),
+        ))
+    return gpus
+
+
+def select_gpus(num_gpus: int) -> Optional[List[int]]:
+    """Picks the `num_gpus` least-loaded GPUs on this node and exposes only them via CUDA_VISIBLE_DEVICES.
+
+    Idle GPUs are always preferred; if not enough are idle, the least busy remaining GPUs fill the
+    gap (with a warning). Must run before CUDA is initialized in this process; torchrun workers
+    inherit the resulting environment. A CUDA_VISIBLE_DEVICES set by the user is respected as-is.
+
+    Args:
+        num_gpus: Number of GPUs the run needs.
+
+    Returns:
+        The selected nvidia-smi GPU indices, or None if selection was skipped.
+    """
+    if os.environ.get("CUDA_VISIBLE_DEVICES"):
+        print(f"[*] Using GPUs from CUDA_VISIBLE_DEVICES={os.environ['CUDA_VISIBLE_DEVICES']}")
+        return None
+
+    gpus = query_gpus()
+    if not gpus:
+        return None
+
+    if num_gpus > len(gpus):
+        raise RuntimeError(f"{num_gpus} GPU(s) requested but this node only has {len(gpus)}.")
+
+    ranked = sorted(gpus, key=lambda g: (not g.is_idle, g.num_processes, g.utilization_pct, g.memory_fraction))
+    chosen = sorted(ranked[:num_gpus], key=lambda g: g.index)
+
+    busy = [g for g in chosen if not g.is_idle]
+    if busy:
+        print(f"[!] Only {num_gpus - len(busy)} idle GPU(s) available; also using busy GPU(s): "
+              + ", ".join(f"{g.index} ({g.utilization_pct}% util, {g.memory_used_mib}/{g.memory_total_mib} MiB, "
+                          f"{g.num_processes} proc)" for g in busy))
+
+    # Match CUDA's device numbering to nvidia-smi's so the printed indices are the real ones.
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(g.index) for g in chosen)
+    print(f"[*] Selected GPU(s) {os.environ['CUDA_VISIBLE_DEVICES']}: "
+          + ", ".join(f"{g.index}={g.name}" for g in chosen))
+    return [g.index for g in chosen]

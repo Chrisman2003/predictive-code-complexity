@@ -1,0 +1,1 @@
+This directory will house results for the project, as well as model checkpoints.
