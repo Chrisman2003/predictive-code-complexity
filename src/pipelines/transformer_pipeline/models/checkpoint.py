@@ -9,6 +9,7 @@ from src.pipelines.transformer_pipeline.models.architecture import TransformerAr
 
 
 CHECKPOINT_VERSION = 3  # 1 = old Linear(K-1) head; 2 = CORAL head + config-carrying checkpoint; 3 = composed SequencePooler
+LEGACY_HEAD_DEPTH = 1  # Checkpoints saved before mlp_head_depth existed always have one hidden layer
 
 
 def save_weights(
@@ -55,13 +56,31 @@ def save_weights(
     print(f"[+] Model weights saved successfully to {save_path}")
 
 
-def load_resume_config(path):
-    """Reads the configurations stored in a rolling resume checkpoint.
-
-    Lets a resumed run reuse the exact hyperparameters it was started with, including tuned ones.
+def _upgrade_train_cfg(saved_train_cfg):
+    """Translates a training configuration saved by an older version to the current field names.
 
     Args:
-        path: Filesystem path to a checkpoint_latest file.
+        saved_train_cfg: Dictionary read from a checkpoint, empty if none was stored.
+
+    Returns:
+        New dictionary that is accepted by TrainingConfig.
+    """
+    train_cfg = dict(saved_train_cfg)
+    for legacy_key in ("strategy", "fine_tuning"): # Checkpoints saved before the fine_tune rename
+        if legacy_key in train_cfg:
+            train_cfg.setdefault("fine_tune", train_cfg.pop(legacy_key))
+    if train_cfg:
+        train_cfg.setdefault("mlp_head_depth", LEGACY_HEAD_DEPTH)
+    return train_cfg
+
+
+def load_resume_config(path):
+    """Reads the configurations stored in a rolling resume checkpoint or a saved best model.
+
+    Lets another run reuse the exact hyperparameters of the original one, including tuned ones.
+
+    Args:
+        path: Filesystem path to a checkpoint_latest or best_model file.
 
     Returns:
         Tuple of (model_cfg, train_cfg) dictionaries. Both are empty for checkpoints written before
@@ -69,7 +88,7 @@ def load_resume_config(path):
     """
     checkpoint = torch.load(path, map_location="cpu", mmap=True) # mmap: only the configs are read, not the weights
     model_cfg = {k: v for k, v in checkpoint.get("model_cfg", {}).items() if k not in ("run_dir", "resume_path")}
-    return model_cfg, dict(checkpoint.get("train_cfg", {}))
+    return model_cfg, _upgrade_train_cfg(checkpoint.get("train_cfg", {}))
 
 
 def load_weights(
@@ -115,10 +134,7 @@ def load_weights(
         )
 
     saved_model_cfg_dict = dict(checkpoint.get("model_cfg", {}))
-    saved_train_cfg_dict = dict(checkpoint.get("train_cfg", {}))
-    for legacy_key in ("strategy", "fine_tuning"): # Checkpoints saved before the fine_tune rename
-        if legacy_key in saved_train_cfg_dict:
-            saved_train_cfg_dict.setdefault("fine_tune", saved_train_cfg_dict.pop(legacy_key))
+    saved_train_cfg_dict = _upgrade_train_cfg(checkpoint.get("train_cfg", {}))
 
     if "model_name" in checkpoint:
         saved_model_cfg_dict["model_name"] = checkpoint["model_name"]
@@ -144,3 +160,21 @@ def load_weights(
     model.eval()
     print(f"[+] Model weights loaded successfully from {load_path}")
     return model, loaded_model_cfg, loaded_train_cfg
+
+
+def save_calibration(path, calibration_scores):
+    """Adds the validation scores needed for prediction intervals to a saved checkpoint.
+
+    Args:
+        path: Filesystem path to a best_model file, which is replaced atomically.
+        calibration_scores: List with one score per validation story.
+    """
+    checkpoint = torch.load(path, map_location="cpu")
+    checkpoint["calibration_scores"] = calibration_scores
+    torch.save(checkpoint, path + ".tmp")
+    os.replace(path + ".tmp", path)
+
+
+def load_calibration(path):
+    """Reads the validation scores for prediction intervals, or None if the checkpoint has none."""
+    return torch.load(path, map_location="cpu", mmap=True).get("calibration_scores")

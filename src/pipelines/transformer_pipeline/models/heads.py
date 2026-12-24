@@ -87,40 +87,42 @@ def invert_targets(preds, mode):
     raise ValueError(f"Unsupported target_transform: {mode}")
 
 
-def build_mlp_head(in_dim, width, activation_fn, dropout_prob, num_classes, head_type="coral"):
-    """Constructs the MLP projection and configured prediction output head.
+def build_mlp_head(in_dim, width, activation_fn, dropout_prob, num_classes, head_type="coral", depth=0):
+    """Constructs the prediction head with a configurable number of hidden layers.
 
-    Builds a sequential network consisting of a linear projection, layer normalization, configurable activation, dropout regularization, and either a rank-consistent CORAL
-    classification layer or a continuous linear regression layer.
+    Every hidden layer consists of a linear projection, layer normalization, activation and dropout. They are followed by either a rank-consistent CORAL classification layer
+    or a continuous linear regression layer. Without hidden layers, only dropout is applied to the pooled embedding before the output layer.
 
     Args:
         in_dim: Dimensionality of the pooled sequence embedding.
-        width: Hidden width of the intermediate MLP projection layer.
+        width: Width of every hidden layer (unused when depth is 0).
         activation_fn: Name of the activation function ('relu', 'gelu', or 'silu').
-        dropout_prob: Dropout probability applied before the final output layer.
+        dropout_prob: Dropout probability applied after every hidden layer.
         num_classes: Total number of discrete ordinal classes (used when head_type='coral').
         head_type: Output head variant ('coral' or 'regression'). Defaults to 'coral'.
+        depth: Number of hidden layers. Defaults to 0.
 
     Returns:
         A sequential PyTorch module mapping pooled embeddings to head outputs.
 
     Raises:
-        ValueError: If `head_type` is not supported.
+        ValueError: If `head_type` is not supported or `depth` is negative.
     """
-    activations = {"relu": nn.ReLU(), "gelu": nn.GELU(), "silu": nn.SiLU()}
-    mapped_activation_fn = activations[activation_fn]
+    if depth < 0:
+        raise ValueError(f"mlp_head_depth must be 0 or larger, got {depth}")
+    activations = {"relu": nn.ReLU, "gelu": nn.GELU, "silu": nn.SiLU}
 
+    out_dim = width if depth > 0 else in_dim
     if head_type == "coral":
-        output_layer = CoralHead(width, num_classes)
+        output_layer = CoralHead(out_dim, num_classes)
     elif head_type == "regression":
-        output_layer = RegressionHead(width)
+        output_layer = RegressionHead(out_dim)
     else:
         raise ValueError(f"Unsupported head_type: {head_type}")
 
-    return nn.Sequential(
-        nn.Linear(in_dim, width),
-        nn.LayerNorm(width),
-        mapped_activation_fn, # Lower Case version of parsed Activation Function name
-        nn.Dropout(dropout_prob),
-        output_layer,
-    )
+    if depth == 0:
+        return nn.Sequential(nn.Dropout(dropout_prob), output_layer)
+    layers = []
+    for i in range(depth):
+        layers += [nn.Linear(in_dim if i == 0 else width, width), nn.LayerNorm(width), activations[activation_fn](), nn.Dropout(dropout_prob)]
+    return nn.Sequential(*layers, output_layer)

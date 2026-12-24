@@ -4,6 +4,7 @@ from src.pipelines.transformer_pipeline.inference.predictor import (
     predict,
     predict_logits,
     predict_proba,
+    snap_to_scale,
 )
 
 __all__ = [
@@ -12,5 +13,6 @@ __all__ = [
     "predict",
     "predict_proba",
     "evaluate",
+    "snap_to_scale",
 ]
 

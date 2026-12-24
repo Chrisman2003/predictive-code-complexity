@@ -9,7 +9,7 @@ from src.pipelines.transformer_pipeline.models.checkpoint import (
     save_weights,
 )
 from src.pipelines.transformer_pipeline.models.heads import CoralHead, RegressionHead, build_mlp_head, transform_targets, invert_targets
-from src.pipelines.transformer_pipeline.models.pooling import SequencePooler
+from src.pipelines.transformer_pipeline.models.pooling import QFormer, SequencePooler
 
 __all__ = [
     "GENERATIVE_MODEL_TYPES",
@@ -23,5 +23,6 @@ __all__ = [
     "build_mlp_head",
     "transform_targets",
     "invert_targets",
+    "QFormer",
     "SequencePooler",
 ]

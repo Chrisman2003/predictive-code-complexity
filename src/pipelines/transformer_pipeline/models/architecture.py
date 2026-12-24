@@ -38,6 +38,7 @@ class TransformerArchitecture(nn.Module):
         self.config = config if config is not None else AutoConfig.from_pretrained(self.model_name)
         # 2. Tunable Hyperparameters
         self.dropout_prob = train_cfg.dropout_prob
+        self.mlp_head_depth = train_cfg.mlp_head_depth
         self.mlp_head_width = train_cfg.mlp_head_width 
         self.activation_fn = train_cfg.activation_fn
         self.pooling = train_cfg.pooling
@@ -63,7 +64,7 @@ class TransformerArchitecture(nn.Module):
             self.backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False}) # Reentrant breaks DDP
 
         d_model = self.config.hidden_size
-        self.pooler = SequencePooler(self.pooling, d_model)
+        self.pooler = SequencePooler(self.pooling, d_model, dropout=self.dropout_prob)
         self.head = build_mlp_head(
             d_model,
             self.mlp_head_width,
@@ -71,6 +72,7 @@ class TransformerArchitecture(nn.Module):
             self.dropout_prob,
             self.num_classes,
             head_type=self.head_type,
+            depth=self.mlp_head_depth,
         )
 
     # ------------------------------------------------------------------ config
@@ -102,13 +104,14 @@ class TransformerArchitecture(nn.Module):
         exact same architecture can be re-instantiated for evaluation or inference without relying on external configuration files.
 
         Returns:
-            Dict[str, Any]: A dictionary mapping initialization parameter names ('model_name', 'num_classes', 'dropout_prob', 'mlp_head_width', 'activation_fn', 'pooling',
+            Dict[str, Any]: A dictionary mapping initialization parameter names ('model_name', 'num_classes', 'dropout_prob', 'mlp_head_depth', 'mlp_head_width', 'activation_fn', 'pooling',
             'head_type', 'target_transform') to their corresponding values.
         """
         return {
             "model_name": self.model_name,
             "num_classes": self.num_classes,
             "dropout_prob": self.dropout_prob,
+            "mlp_head_depth": self.mlp_head_depth,
             "mlp_head_width": self.mlp_head_width,
             "activation_fn": self.activation_fn,
             "pooling": self.pooling,

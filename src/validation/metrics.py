@@ -3,11 +3,12 @@ Evaluation metrics for story-point estimation.
 
 All functions work on raw story points (not ranks), so numbers are comparable
 with the GPT2SP / Deep-SE literature. `y_pred` is expected to be the decoded
-scale value (1, 2, 3, 5, 8, 13, 20); `y_true` should be the *raw* point value.
+scale value (1, 2, 3, 5, 8, 13, 21); `y_true` should be the *raw* point value.
 """
 from typing import Dict, Optional, Sequence
 
 import numpy as np
+from scipy.stats import t
 
 
 def _arr(x: Sequence[float]) -> np.ndarray:
@@ -48,6 +49,49 @@ def standardized_accuracy(mae_model: float, mae_random: float) -> float:
     return (1.0 - mae_model / mae_random) * 100.0
 
 
+def bootstrap_interval(statistic, *errors, confidence=0.95, n_resamples=10_000, seed=0):
+    """Confidence interval of a statistic for the choice of test stories (percentile bootstrap).
+
+    The stories are repeatedly redrawn with replacement and the statistic is recomputed each time. All error
+    arrays use the same redrawn stories, so comparisons between two models stay paired.
+
+    Args:
+        statistic: Function that turns the redrawn error arrays into one number.
+        *errors: Arrays with one value per story, all in the same story order.
+        confidence: Coverage of the interval.
+        n_resamples: Number of redrawn story sets.
+        seed: Random seed, so repeated evaluations give the same interval.
+
+    Returns:
+        List with the lower and upper bound.
+    """
+    rng = np.random.default_rng(seed)
+    n = len(errors[0])
+    values = []
+    for _ in range(n_resamples):
+        idx = rng.integers(0, n, size=n)
+        values.append(statistic(*(e[idx] for e in errors)))
+    tail = (1.0 - confidence) / 2.0
+    return np.quantile(values, [tail, 1.0 - tail]).tolist()
+
+
+def t_interval(values, confidence=0.95):
+    """Confidence interval of the mean over a few independent runs, e.g. one value per seed (Student's t).
+
+    Args:
+        values: One value per run.
+        confidence: Coverage of the interval.
+
+    Returns:
+        List with the lower and upper bound, or None for a single run, which carries no noise estimate.
+    """
+    if len(values) < 2:
+        return None
+    x = _arr(values)
+    margin = t.ppf((1.0 + confidence) / 2.0, len(x) - 1) * x.std(ddof=1) / np.sqrt(len(x))
+    return [float(x.mean() - margin), float(x.mean() + margin)]
+
+
 def compute_metrics(
     y_true: Sequence[float],
     y_pred: Sequence[float],
@@ -57,11 +101,16 @@ def compute_metrics(
     Headline metrics. If `reference_points` (normally the training points) is
     given, also returns the median/mean baselines, the improvement over the
     median baseline, and standardized accuracy.
+
+    The MAE and the improvement come with a 95% confidence interval for the
+    choice of test stories (`*_ci`, lower and upper bound).
     """
     y, p = _arr(y_true), _arr(y_pred)
-    out: Dict[str, float] = {
+    errors = np.abs(y - p)
+    out = {
         "n": int(len(y)),
         "mae": mae(y, p),
+        "mae_ci": bootstrap_interval(np.mean, errors),
         "mdae": mdae(y, p),
         "macro_mae": macro_mae(y, p),
         "pred_std": float(p.std()),
@@ -72,6 +121,9 @@ def compute_metrics(
         out["baseline_mean_mae"] = mae(y, np.full_like(y, ref.mean()))
         base = out["baseline_median_mae"]
         out["improvement_vs_median_pct"] = (1.0 - out["mae"] / base) * 100.0 if base > 0 else float("nan")
+        if base > 0:
+            base_errors = np.abs(y - np.median(ref))
+            out["improvement_vs_median_ci"] = bootstrap_interval(lambda e, b: (1.0 - e.mean() / b.mean()) * 100.0, errors, base_errors)
         out["sa"] = standardized_accuracy(out["mae"], random_guess_mae(y, ref))
     return out
 

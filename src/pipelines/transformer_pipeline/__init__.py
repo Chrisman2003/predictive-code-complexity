@@ -38,10 +38,10 @@ from src.pipelines.transformer_pipeline.training import (
     write_run_config,
 )
 from src.pipelines.transformer_pipeline.config import DistributedConfig
-from src.pipelines.transformer_pipeline.validation.config import ProbingConfig
+from src.pipelines.transformer_pipeline.validation.config import AblationConfig, ProbingConfig
 from src.pipelines.transformer_pipeline.analytics import plot_loss_curve, plot_val_mae_curve, save_training_plots, write_test_tables, plot_probing_curve, save_probing_plots, write_probing_json, write_probing_tables
 from src.pipelines.transformer_pipeline.models import RegressionHead, transform_targets, invert_targets
-from src.pipelines.transformer_pipeline.validation import LayerWiseProbeModule, LayerWiseProber, run_probing
+from src.pipelines.transformer_pipeline.validation import LayerWiseProbeModule, LayerWiseProber, run_probing, TrainingAblator, InferenceAblator, run_ablation
 from src.pipelines.transformer_pipeline.training import RegressionLoss, build_loss_fn, DistributedContext, setup_distributed, cleanup_distributed, wrap_model, unwrap_model, get_full_model_state_dict
 
 __all__ = [
@@ -49,7 +49,11 @@ __all__ = [
     "TrainingConfig",
     "TuningSearchSpace",
     "DistributedConfig",
+    "AblationConfig",
     "ProbingConfig",
+    "TrainingAblator",
+    "InferenceAblator",
+    "run_ablation",
     "StoryPointDataset",
     "OrdinalDataCollator",
     "build_tokenizer",

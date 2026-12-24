@@ -74,6 +74,17 @@ predict-complexity predict \
   --distributed fsdp
 
 
+# ABLATION - EXAMPLE PROMPT:
+# --mode training retrains the checkpoint's configuration without one component at a time (add --gpus N as in the original training).
+# --mode inference removes inputs or components from the trained model; it needs no --train-data.
+predict-complexity ablate \
+  --mode training \
+  --checkpoints results/microsoft-codebert-base/checkpoints/best_model.pt \
+  --train-data data/Apache/NEWMESOS/train.json \
+  --val-data data/Apache/NEWMESOS/val.json \
+  --test-data data/Apache/NEWMESOS/test.json
+
+
 # DATASET DOWNLOADING - EXAMPLE PROMPT:
 predict-complexity extract \
   --source jira \ 

@@ -13,7 +13,7 @@ def plot_loss_curve(history, best_epoch, save_path):
 
     Args:
         history: List of per-epoch metric dictionaries containing 'epoch', 'train_loss', and 'val_loss'.
-        best_epoch: 1-based epoch index achieving the lowest validation loss.
+        best_epoch: 1-based epoch index achieving the lowest validation MAE.
         save_path: Destination filesystem path for the output PNG file.
 
     Returns:
@@ -52,7 +52,7 @@ def plot_val_mae_curve(history, head_type, best_epoch, save_path):
     Args:
         history: List of per-epoch metric dictionaries containing validation MAE series.
         head_type: Active model head variant ('coral' or 'regression').
-        best_epoch: 1-based epoch index achieving the lowest validation loss.
+        best_epoch: 1-based epoch index achieving the lowest validation MAE.
         save_path: Destination filesystem path for the output PNG file.
 
     Returns:
@@ -100,7 +100,7 @@ def save_training_plots(history, head_type, best_epoch, plots_dir):
     Args:
         history: List of per-epoch training and validation metric dictionaries.
         head_type: Active model head variant ('coral' or 'regression').
-        best_epoch: 1-based epoch index achieving the lowest validation loss.
+        best_epoch: 1-based epoch index achieving the lowest validation MAE.
         plots_dir: Output directory where PNG plot files are saved.
 
     Returns:
@@ -206,3 +206,47 @@ def save_probing_plots(val_layers, best_loss_layer, best_mae_layer, plots_dir, t
         os.path.join(plots_dir, "layer_loss_curve.png"),
     )
     return {"layer_mae_curve": mae_path, "layer_loss_curve": loss_path}
+
+
+def plot_ablation_mae(rows, mode, save_path):
+    """Plots how much the test MAE changes without each component and saves the figure as PNG.
+
+    The zero line is the baseline. Bars to the right mean that the error rises without the component, so it
+    contributes. Whiskers show the 95% confidence interval; if one crosses zero, the effect is unclear.
+
+    Args:
+        rows: List of summary rows, starting with the baseline.
+        mode: Ablation mode ('training' or 'inference').
+        save_path: Destination filesystem path for the output PNG file.
+
+    Returns:
+        Path to the saved PNG file.
+    """
+    baseline, ablations = rows[0], rows[1:]
+    deltas = [row["test"]["delta_mae"] for row in ablations]
+    intervals = [row["test"]["delta_mae_ci"] or [delta, delta] for row, delta in zip(ablations, deltas)] # A single run has no interval
+    colors = ["#257de0" if delta >= 0 else "#ec4647" for delta in deltas]
+
+    fig, ax = plt.subplots(figsize=(9, 1.8 + 0.35 * len(ablations)))
+    ax.barh(range(len(ablations)), deltas, height=0.6, color=colors, zorder=2)
+    for i, (delta, (low, high)) in enumerate(zip(deltas, intervals)):
+        if high > low:
+            ax.plot([low, high], [i, i], color="#666666", linewidth=1.2, marker="|", markersize=7, zorder=4)
+        tip = max(high, delta) if delta >= 0 else min(low, delta)
+        ax.annotate(f"{delta:+.3f}", (tip, i), xytext=(5 if delta >= 0 else -5, 0), textcoords="offset points", ha="left" if delta >= 0 else "right", va="center", fontsize=9)
+    ax.axvline(0, color="#666666", linewidth=1.2, zorder=3)
+
+    ax.set_yticks(range(len(ablations)), [row["name"] for row in ablations])
+    ax.invert_yaxis() # Largest contribution on top
+    ax.margins(x=0.15)
+    ax.set_title(f"{mode.capitalize()} Ablation (Baseline Test MAE: {baseline['test']['mae']:.3f})")
+    ax.set_xlabel("Change in Test MAE Without the Component (Story Points)")
+    ax.grid(True, axis="x", alpha=0.3)
+    ax.spines[["top", "right"]].set_visible(False)
+    handles = [plt.Rectangle((0, 0), 1, 1, color="#257de0"), plt.Rectangle((0, 0), 1, 1, color="#ec4647"), plt.Line2D([], [], color="#666666", linewidth=1.2, marker="|", markersize=7)]
+    ax.legend(handles, ["Worse without it", "Better without it", "95% confidence interval"], loc="upper center", bbox_to_anchor=(0.5, -0.9 / fig.get_figheight()), ncol=3, frameon=False)
+
+    os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
+    fig.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return save_path

@@ -17,19 +17,27 @@ from src.pipelines.transformer_pipeline.inference import TransformerPredictor
 from src.pipelines.transformer_pipeline.models import load_resume_config
 from src.pipelines.transformer_pipeline.training import tune_and_fit, setup_distributed, cleanup_distributed
 from src.pipelines.transformer_pipeline.training.distributed import select_gpus
-from src.pipelines.transformer_pipeline.validation import run_probing
+from src.pipelines.transformer_pipeline.validation import run_ablation, run_probing
 from src.pipelines.ranking_pipeline.pipeline import run_ranking_pipeline
-from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace, DistributedConfig
+from src.pipelines.transformer_pipeline.config import INTERVAL_COVERAGE, ModelConfig, TrainingConfig, TuningSearchSpace, DistributedConfig
 from src.pipelines.transformer_pipeline.validation.config import ProbingConfig
 
 
 def print_metrics(title: str, m: Dict[str, float]) -> None:
-    """Pretty-print the dict returned by TransformerPredictor.evaluate()."""
+    """Pretty-print the dict returned by TransformerPredictor.evaluate(). Brackets are 95% confidence intervals."""
     print(f"--- {title} (n={m['n']}) ---")
-    print(f"MAE {m['mae']:.3f} | MdAE {m['mdae']:.3f} | macro-MAE {m['macro_mae']:.3f} | pred std {m['pred_std']:.3f}")
+    print(f"MAE {m['mae']:.3f} [{m['mae_ci'][0]:.3f}, {m['mae_ci'][1]:.3f}] | MdAE {m['mdae']:.3f} | macro-MAE {m['macro_mae']:.3f} | pred std {m['pred_std']:.3f}")
     if "baseline_median_mae" in m:
+        ci = m.get("improvement_vs_median_ci")
         print(f"Median baseline MAE {m['baseline_median_mae']:.3f} | Mean baseline MAE {m['baseline_mean_mae']:.3f} "
-              f"| improvement vs median {m['improvement_vs_median_pct']:+.1f}% | SA {m['sa']:.1f}%")
+              f"| improvement vs median {m['improvement_vs_median_pct']:+.1f}%{f' [{ci[0]:+.1f}%, {ci[1]:+.1f}%]' if ci else ''} | SA {m['sa']:.1f}%")
+    if "interval_coverage_pct" in m:
+        ci = m["interval_coverage_ci"]
+        print(f"{m['interval_target_pct']:.0f}% prediction intervals: contain the true points for {m['interval_coverage_pct']:.1f}% [{ci[0]:.1f}%, {ci[1]:.1f}%] of stories "
+              f"| mean width {m['interval_width']:.1f} of {m['interval_max_width']} scale values")
+    if "fixed_interval" in m:
+        low, high = m["fixed_interval"]
+        print(f"Same range for every story ({low:g} to {high:g}): {m['fixed_interval_coverage_pct']:.1f}% of stories | width {m['fixed_interval_width']:.1f}")
 
 
 def _in_torchrun_worker() -> bool:
@@ -37,17 +45,21 @@ def _in_torchrun_worker() -> bool:
     return "LOCAL_RANK" in os.environ
 
 
-def prepare_gpus(args: argparse.Namespace) -> None:
+def prepare_gpus(args, training):
     """Selects idle GPUs for this run, validates --gpus, and defaults the strategy to DDP for multi-GPU training.
 
     Must run before CUDA is initialized. Inference paths always use a single GPU.
+
+    Args:
+        args: Parsed CLI arguments with gpus and distributed (updated in place).
+        training: Whether this run trains a model.
     """
     import torch
 
     if args.gpus < 1:
         print("[!] Error: --gpus must be >= 1.")
         sys.exit(1)
-    if not args.train:
+    if not training:
         args.gpus = 1
 
     try:
@@ -136,14 +148,8 @@ def setup_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument("--train-data", type=str, help="Path to training dataset (.json, .jsonl or .csv)")
     predict_parser.add_argument("--val-data", type=str, help="Path to validation dataset (.json, .jsonl or .csv)")
     predict_parser.add_argument("--test-data", type=str, help="Held-out test dataset (.json, .jsonl or .csv); required for --train and written to tables.md")
-    predict_parser.add_argument("--tune", action="store_true", help="Run Optuna hyperparameter tuning before training (uses config.py boundaries)")
-    predict_parser.add_argument("--tune-sampler", type=str, choices=["tpe", "grid"], help="Optuna search sampler ('tpe' Bayesian search or exhaustive 'grid' search)")
-    predict_parser.add_argument("--n-trials", type=int, help="Number of Optuna trials when using the TPE sampler (ignored for grid search)")
-    predict_parser.add_argument("--tune-epochs", type=int, help="Maximum training epochs per tuning trial")
-    predict_parser.add_argument("--tune-patience", type=int, help="Early-stopping patience per tuning trial")
-    predict_parser.add_argument("--tune-pruner", action="store_const", const=True, default=None, help="Enable Optuna MedianPruner to abort underperforming trials early")
-    predict_parser.add_argument("--tune-sqlite", action="store_const", const=True, default=None, help="Persist Optuna trials to a temporary SQLite DB for crash resumption (deleted after the final training finishes)")
-    predict_parser.add_argument("--weights", type=str, default=None, help="Path to a trained checkpoint (e.g., results/<run>/checkpoints/best_model.pt) for --story or standalone --test-data")
+    predict_parser.add_argument("--tune", action="store_true", help="Run Optuna hyperparameter tuning before training (configured by TuningSearchSpace in config.py). Rerun the same command to resume after an interruption")
+    predict_parser.add_argument("--checkpoints", type=str, default=None, help="Path to a trained checkpoint (e.g., results/<run>/checkpoints/best_model.pt) for --story or standalone --test-data")
     predict_parser.add_argument("--story", type=str, help="Single User Story text string to run inference on")
 
     # ---------------------------------------------------------
@@ -162,12 +168,13 @@ def setup_parser() -> argparse.ArgumentParser:
     # TRAINING CONFIGURATION (Maps directly to TrainingConfig)
     # ---------------------------------------------------------
     # Structural Hyperparameters
-    predict_parser.add_argument("--pooling", type=str, choices=["cls", "eos", "mean", "max", "self-attentive"], help="Pooling over backbone outputs")
+    predict_parser.add_argument("--pooling", type=str, choices=["cls", "eos", "mean", "max", "self-attentive", "qformer"], help="Pooling over backbone outputs")
     predict_parser.add_argument("--head-type", type=str, choices=["coral", "regression"], help="Output head type (ordinal CORAL or continuous regression)")
     predict_parser.add_argument("--regression-loss", type=str, choices=["huber", "mse", "mae"], help="Loss function for the regression head")
     predict_parser.add_argument("--huber-delta", type=float, help="Delta threshold for Huber regression loss")
     predict_parser.add_argument("--target-transform", type=str, choices=["none", "log1p"], help="Target transform applied during regression training")
-    predict_parser.add_argument("--mlp-head-width", type=int, help="Width of the hidden layer in the head")
+    predict_parser.add_argument("--mlp-head-depth", type=int, help="Number of hidden layers in the head (default: 0, the output layer sits directly on the pooled embedding)")
+    predict_parser.add_argument("--mlp-head-width", type=int, help="Width of every hidden layer in the head (needs --mlp-head-depth of at least 1)")
     predict_parser.add_argument("--activation-fn", type=str, choices=["gelu", "relu", "silu"], help="Activation function in the head")
     predict_parser.add_argument("--dropout-prob", type=float, help="Head dropout probability")
     
@@ -279,8 +286,8 @@ def setup_parser() -> argparse.ArgumentParser:
     probe_parser.add_argument("--train-data", type=str, required=True, help="Path to training dataset (.json, .jsonl or .csv)")
     probe_parser.add_argument("--val-data", type=str, required=True, help="Path to validation dataset (.json, .jsonl or .csv)")
     probe_parser.add_argument("--test-data", type=str, required=True, help="Path to test dataset (.json, .jsonl or .csv)")
-    probe_parser.add_argument("--model", type=str, default="microsoft/codebert-base", help="Pre-trained Transformer backbone (used when --weights is omitted)")
-    probe_parser.add_argument("--weights", type=str, default=None, help="Optional trained checkpoint path to probe instead of a fresh backbone")
+    probe_parser.add_argument("--model", type=str, default="microsoft/codebert-base", help="Pre-trained Transformer backbone (used when --checkpoints is omitted)")
+    probe_parser.add_argument("--checkpoints", type=str, default=None, help="Optional trained checkpoint path to probe instead of a fresh backbone")
     probe_parser.add_argument("--backend", type=str, choices=["pytorch", "sklearn"], help="Probe head backend ('pytorch' linear heads or 'sklearn' logistic/linear regression)")
     probe_parser.add_argument("--task-type", type=str, choices=["coral", "regression"], help="Probing task type (ordinal classification or continuous regression)")
     probe_parser.add_argument("--pooling", type=str, choices=["cls", "eos", "mean", "max"], help="Parameter-free pooling over each layer's token representations")
@@ -298,6 +305,22 @@ def setup_parser() -> argparse.ArgumentParser:
     probe_parser.add_argument("--max-length", type=int, help="Max tokens per story")
     probe_parser.add_argument("--seed", type=int, help="Random seed for reproducibility")
     probe_parser.add_argument("--run-dir", type=str, help="Root output directory (artifacts saved under <run-dir>/probing/)")
+
+    # ==========================================
+    # 7. ABLATION SUBCOMMAND
+    # ==========================================
+    ablate_parser = subparsers.add_parser(
+        "ablate",
+        help="Measure the contribution of single components by removing them (configured by AblationConfig in validation/config.py)",
+    )
+    ablate_parser.add_argument("--mode", type=str, choices=["training", "inference"], required=True, help="training: retrain the checkpoint's configuration without a component. inference: remove an input or component from the trained model")
+    ablate_parser.add_argument("--checkpoints", type=str, required=True, help="Trained checkpoint used as the baseline (e.g., results/<run>/checkpoints/best_model.pt)")
+    ablate_parser.add_argument("--train-data", type=str, help="Path to training dataset (.json, .jsonl or .csv); required for --mode training")
+    ablate_parser.add_argument("--val-data", type=str, required=True, help="Path to validation dataset (.json, .jsonl or .csv)")
+    ablate_parser.add_argument("--test-data", type=str, required=True, help="Path to test dataset (.json, .jsonl or .csv)")
+    ablate_parser.add_argument("--run-dir", type=str, help="Root output directory (default: the checkpoint's run directory; artifacts saved under <run-dir>/ablation/<mode>/)")
+    ablate_parser.add_argument("--gpus", type=int, default=1, help="Number of GPUs per training run (--mode training only)")
+    ablate_parser.add_argument("--distributed", type=str, choices=["none", "ddp", "fsdp"], help="Multi-GPU strategy (default: ddp when --gpus > 1)")
     return parser
 
 
@@ -315,11 +338,11 @@ def main():
             repo_url=args.repo  # Pass the repo flag down to the pipeline
         )
     elif args.command == "predict":
-        weights_path = args.weights
+        weights_path = args.checkpoints
 
         # torchrun workers inherit the parent's GPU selection via CUDA_VISIBLE_DEVICES
         if not _in_torchrun_worker():
-            prepare_gpus(args)
+            prepare_gpus(args, training=args.train)
 
         if args.train:
             if not args.train_data or not args.val_data or not args.test_data:
@@ -380,6 +403,7 @@ def main():
                     "regression_loss": args.regression_loss,
                     "huber_delta": args.huber_delta,
                     "target_transform": args.target_transform,
+                    "mlp_head_depth": args.mlp_head_depth,
                     "mlp_head_width": args.mlp_head_width,
                     "activation_fn": args.activation_fn,
                     "dropout_prob": args.dropout_prob,
@@ -403,15 +427,7 @@ def main():
                 }.items() if v is not None}}
                 train_cfg = TrainingConfig(**train_kwargs)
 
-                tune_kwargs = {k: v for k, v in {
-                    "sampler": args.tune_sampler,
-                    "n_trials": args.n_trials,
-                    "tune_epochs": args.tune_epochs,
-                    "tune_patience": args.tune_patience,
-                    "use_pruner": args.tune_pruner,
-                    "use_sqlite": args.tune_sqlite,
-                }.items() if v is not None}
-                tune_cfg = TuningSearchSpace(**tune_kwargs)
+                tune_cfg = TuningSearchSpace()
 
                 if dist_ctx.is_main:
                     if train_cfg.head_type == "coral" and (
@@ -421,12 +437,14 @@ def main():
                     ):
                         print("[!] --target-transform / --regression-loss / --huber-delta only apply to "
                               "--head-type regression and are ignored.")
+                    if args.mlp_head_width is not None and train_cfg.mlp_head_depth == 0 and not args.tune:
+                        print("[!] --mlp-head-width is ignored because the head has no hidden layers. Set --mlp-head-depth to 1 or more.")
 
                     print(f"[*] Initializing Prediction Pipeline Backbone: {model_cfg.model_name} | Head: {train_cfg.head_type} | Distributed: {dist_ctx.strategy} (world_size={dist_ctx.world_size})")
 
                     print("================================================================================")
                     print("STARTING STORY POINT PREDICTION PIPELINE TRAINING")
-                    tune_info = f"{args.tune} (sampler={tune_cfg.sampler}, pruner={tune_cfg.use_pruner}, sqlite={tune_cfg.use_sqlite})" if args.tune else "False"
+                    tune_info = f"{args.tune} (sampler={tune_cfg.sampler}, pruner={tune_cfg.use_pruner})" if args.tune else "False"
                     print(f"Backbone: {model_cfg.model_name} | Head: {train_cfg.head_type} | Distributed: {dist_ctx.strategy} | Hyperparameter Tuning: {tune_info}")
                     print("================================================================================")
 
@@ -451,7 +469,7 @@ def main():
                     print("================================================================================")
                     summary_msg = (
                         f"TRAINING COMPLETE | Best epoch: {metrics.get('best_epoch')} | "
-                        f"Val Loss: {metrics.get('best_val_loss', 0.0):.4f} | "
+                        f"Val Loss: {metrics.get('val_loss', 0.0):.4f} | "
                         f"Val MAE (points): {metrics.get('val_mae', 0.0):.4f}"
                     )
                     if train_cfg.head_type == "coral":
@@ -468,16 +486,25 @@ def main():
 
         elif args.story:
             if not weights_path:
-                print("[!] Error: --weights <path/to/best_model.pt> is required for inference or standalone evaluation.")
+                print("[!] Error: --checkpoints <path/to/best_model.pt> is required for inference or standalone evaluation.")
                 sys.exit(1)
             predictor = TransformerPredictor.from_checkpoint(weights_path)
-            predicted_point = predictor.predict([args.story])[0]
+            raw_preds, snapped_preds = predictor.predict([args.story], return_raw=True)
             print(f"\n[+] Input Story: {args.story}")
-            print(f"[+] Predicted Story Points: {predicted_point}\n")
+            if raw_preds is not None:
+                print(f"[+] Raw Predicted Score: {raw_preds[0]:.4f}")
+                print(f"[+] Predicted Story Points (Snapped): {snapped_preds[0]}")
+            else:
+                print(f"[+] Predicted Story Points: {snapped_preds[0]}")
+            if predictor.calibration_scores:
+                low, high = predictor.predict_interval([args.story])[0]
+                print(f"[+] {INTERVAL_COVERAGE:.0%} Prediction Interval: {low:g} to {high:g}\n")
+            else:
+                print("[*] No prediction interval: this checkpoint was trained before intervals were added.\n")
 
         elif args.test_data:
             if not weights_path:
-                print("[!] Error: --weights <path/to/best_model.pt> is required for inference or standalone evaluation.")
+                print("[!] Error: --checkpoints <path/to/best_model.pt> is required for inference or standalone evaluation.")
                 sys.exit(1)
             predictor = TransformerPredictor.from_checkpoint(weights_path)
             print(f"[*] Loading test data from: {args.test_data}")
@@ -487,6 +514,8 @@ def main():
                 print(f"[*] Loading reference training data from: {args.train_data}")
                 _, train_points = load_dataset_file(args.train_data)
             test_eval = predictor.evaluate(test_stories, test_points, train_points)
+            if predictor.calibration_scores:
+                test_eval.update(predictor.evaluate_intervals(test_stories, test_points, train_points))
             print_metrics("TEST", test_eval)
             parent = os.path.dirname(os.path.abspath(weights_path))
             if os.path.basename(parent) == "checkpoints":
@@ -545,7 +574,7 @@ def main():
         probe_cfg = ProbingConfig(**probe_kwargs)
 
         print("================================================================================")
-        source_label = args.weights if args.weights else args.model
+        source_label = args.checkpoints if args.checkpoints else args.model
         print(f"STARTING LAYER-WISE PROBING | Source: {source_label} | Backend: {probe_cfg.backend} | Task: {probe_cfg.task_type}")
         print("================================================================================")
 
@@ -558,7 +587,7 @@ def main():
             probe_cfg=probe_cfg,
             test_stories=test_stories,
             test_points=test_points,
-            weights_path=args.weights,
+            weights_path=args.checkpoints,
             test_data_path=args.test_data,
         )
 
@@ -570,6 +599,38 @@ def main():
         print(f"Best layer (val MAE): {res['best_layer_by_val_mae']} | Best layer (val loss): {res['best_layer_by_val_loss']}")
         print(f"Probing output dir: {res['probing_dir']}")
         print("================================================================================")
+
+    elif args.command == "ablate":
+        training = args.mode == "training"
+        if not _in_torchrun_worker():
+            prepare_gpus(args, training=training)
+            if args.gpus > 1:
+                launch_torchrun(args.gpus, args.distributed)
+                return
+
+        dist_cfg = DistributedConfig(strategy=args.distributed or "none")
+        dist_ctx = setup_distributed(dist_cfg)
+        try:
+            output_dir, rows = run_ablation(
+                mode=args.mode,
+                weights_path=args.checkpoints,
+                train_data=load_dataset_file(args.train_data) if training else None,
+                val_data=load_dataset_file(args.val_data),
+                test_data=load_dataset_file(args.test_data),
+                run_dir=args.run_dir,
+                dist_cfg=dist_cfg,
+                dist_ctx=dist_ctx,
+            )
+            if dist_ctx.is_main:
+                print("================================================================================")
+                print(f"{args.mode.upper()} ABLATION COMPLETE | Baseline Val MAE: {rows[0]['validation']['mae']:.4f} | Test MAE: {rows[0]['test']['mae']:.4f}")
+                for row in rows[1:]:
+                    ci = row["test"]["delta_mae_ci"]
+                    print(f"{row['name']:<20} | Test MAE: {row['test']['mae']:.4f} | Delta: {row['test']['delta_mae']:+.4f}{f' [{ci[0]:+.4f}, {ci[1]:+.4f}]' if ci else ''} | {row['contribution']:<7} | {row['description']}")
+                print(f"Ablation output dir: {output_dir}")
+                print("================================================================================")
+        finally:
+            cleanup_distributed(dist_ctx)
 
     else:
         parser.print_help()

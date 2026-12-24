@@ -1,5 +1,6 @@
 import gc
 import glob
+import hashlib
 import json
 import math
 import os
@@ -13,14 +14,11 @@ from src.pipelines.transformer_pipeline.training.trainer import TransformerTrain
 from src.pipelines.transformer_pipeline.training.distributed import broadcast_object
 
 
-LOG_FLOAT_PARAMS = {"head_lr", "backbone_lr", "weight_decay"}
-
-
 class HyperparameterTuner:
     """Optuna-backed hyperparameter tuner supporting TPE and exhaustive Grid Search.
 
-    Supports optional median pruning between epochs, SQLite-backed trial resumption, and
-    multi-GPU trial synchronization. The database is kept until cleanup() is called, so a crash
+    Supports optional median pruning between epochs and multi-GPU trial synchronization. Every
+    study is stored in a SQLite database, so interrupted tuning can always be resumed. The database is kept until cleanup() is called, so a crash
     during the final training does not discard the finished trials.
     """
     def __init__(
@@ -46,57 +44,65 @@ class HyperparameterTuner:
         self.dist_ctx = dist_ctx
         self.output_dir = self.tuning_space.tuning_dir or self.base_model_cfg.run_dir or os.path.join("results", "tuning")
         self.checkpoints_dir = os.path.join(self.output_dir, "checkpoints")
-        self.storage, self.sqlite_path = None, None # Set on the coordinator rank when SQLite persistence is enabled
+        self.storage, self.sqlite_path = None, None # Set on the coordinator rank
 
     def _suggest_params(self, trial, search_space):
         """Samples one hyperparameter configuration for the given Optuna trial.
 
-        Uses continuous ranges for floating-point parameters under TPE (log-scaled for learning
-        rates and weight decay) and discrete categorical choices under Grid Search or for integer
-        parameters.
+        TPE draws from the full continuous and discrete ranges, while Grid Search picks from their
+        finite grid values. TPE skips the head width when the sampled head has no hidden layers.
 
         Args:
             trial: Active Optuna trial instance proposing hyperparameters.
-            search_space: Dictionary mapping parameter names to non-empty candidate lists.
+            search_space: Dictionary mapping parameter names to FloatRange, IntRange or Choices.
 
         Returns:
             Dictionary mapping each hyperparameter name to its sampled value.
-
-        Raises:
-            ValueError: If any parameter candidate list is empty or the sampler is unsupported.
         """
         sampled = {}
-        sampler = self.tuning_space.sampler
-        for key, values in search_space.items():
-            if not values:
-                raise ValueError(f"Search space for '{key}' cannot be empty.")
-            if sampler == "grid":
-                sampled[key] = trial.suggest_categorical(key, values)
-            elif sampler == "tpe":
-                if any(isinstance(v, float) for v in values):
-                    low = float(min(values))
-                    high = float(max(values))
-                    use_log = (key in LOG_FLOAT_PARAMS) and (low > 0.0) and (low < high)
-                    sampled[key] = trial.suggest_float(key, low, high, log=use_log)
-                else:
-                    sampled[key] = trial.suggest_categorical(key, values)
-            else:
-                raise ValueError(f"Unsupported tuner sampler: {sampler}")
+        for key, dimension in search_space.items():
+            if self.tuning_space.sampler == "grid":
+                sampled[key] = trial.suggest_categorical(key, dimension.grid_values())
+            elif key != "mlp_head_width" or sampled["mlp_head_depth"] > 0:
+                sampled[key] = dimension.suggest(trial, key)
         return sampled
 
-    def _build_study(self, search_space, current_seed):
-        """Creates or reloads the Optuna study with the configured sampler, pruner, and storage.
+    def _study_fingerprint(self, search_space):
+        """Identifies a study by everything that influences its trial results.
 
-        When SQLite persistence is enabled, marks any leftover running trials from an interrupted
+        Prevents an interrupted study from being continued with different settings or data. The
+        trial budget is left out on purpose, so a study can be extended by raising n_trials.
+
+        Args:
+            search_space: Dictionary mapping active parameter names to FloatRange, IntRange or Choices.
+
+        Returns:
+            Short hexadecimal hash used in the database filename.
+        """
+        ignored = {"run_dir", "resume_path", "epochs", "patience", *search_space} # Paths and values replaced in every trial
+        configs = {**asdict(self.base_model_cfg), **asdict(self.base_train_cfg)}
+        space = self.tuning_space
+        identity = [
+            "val_mae_points", # Objective: scores of studies ranked by another metric are not comparable
+            {k: v for k, v in configs.items() if k not in ignored},
+            search_space,
+            [space.sampler, space.tune_epochs, space.tune_patience, space.use_pruner],
+            [[list(ds.user_stories), list(ds.story_points)] for ds in (self.train_dataset, self.val_dataset)],
+        ]
+        return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+    def _build_study(self, search_space, current_seed):
+        """Creates or reloads the SQLite-backed Optuna study with the configured sampler and pruner.
+
+        Marks any leftover running trials from an interrupted
         process as failed and re-queues interrupted grid points so no combination is skipped.
 
         Args:
-            search_space: Dictionary mapping active parameter names to candidate value lists.
-            current_seed: Deterministic seed for sampler initialization and database naming.
+            search_space: Dictionary mapping active parameter names to FloatRange, IntRange or Choices.
+            current_seed: Deterministic seed for sampler initialization.
 
         Returns:
-            Tuple of (study, storage, sqlite_path) where storage and sqlite_path are None for
-            in-memory runs.
+            Tuple of (study, storage, sqlite_path).
 
         Raises:
             ValueError: If the configured sampler name is not 'tpe' or 'grid'.
@@ -106,7 +112,8 @@ class HyperparameterTuner:
         if sampler_name == "tpe":
             sampler = optuna.samplers.TPESampler(seed=current_seed)
         elif sampler_name == "grid":
-            sampler = optuna.samplers.GridSampler(search_space, seed=current_seed)
+            grid = {key: dimension.grid_values() for key, dimension in search_space.items()}
+            sampler = optuna.samplers.GridSampler(grid, seed=current_seed)
         else:
             raise ValueError(f"Unsupported tuner sampler: {sampler_name}")
 
@@ -117,16 +124,7 @@ class HyperparameterTuner:
 
         os.makedirs(self.output_dir, exist_ok=True)
         os.makedirs(self.checkpoints_dir, exist_ok=True)
-        if not self.tuning_space.use_sqlite:
-            study = optuna.create_study(
-                study_name=self.tuning_space.study_name,
-                direction="minimize",
-                sampler=sampler,
-                pruner=pruner,
-            )
-            return study, None, None
-
-        db_filename = f"{self.tuning_space.study_name}_{sampler_name}_seed{current_seed}.db"
+        db_filename = f"{self.tuning_space.study_name}_{self._study_fingerprint(search_space)}.db"
         sqlite_path = os.path.join(self.checkpoints_dir, db_filename)
         storage = optuna.storages.RDBStorage(url=f"sqlite:///{os.path.abspath(sqlite_path)}")
         study = optuna.create_study(
@@ -165,7 +163,7 @@ class HyperparameterTuner:
     def cleanup(self):
         """Removes the temporary SQLite database once the final training has finished.
 
-        Does nothing for in-memory studies and on worker ranks.
+        Does nothing on worker ranks.
         """
         storage, sqlite_path = self.storage, self.sqlite_path
         if storage is not None and hasattr(storage, "engine"):
@@ -207,7 +205,7 @@ class HyperparameterTuner:
             "n_complete": n_complete,
             "n_pruned": n_pruned,
             "best_trial_number": study.best_trial.number,
-            "best_val_loss": float(study.best_value),
+            "best_val_mae": float(study.best_value),
             "best_config": dict(study.best_params),
             "trials": trials_data,
         }
@@ -223,7 +221,7 @@ class HyperparameterTuner:
             current_seed: Deterministic seed shared across all distributed ranks.
 
         Returns:
-            Dictionary containing the winning configuration and best validation loss.
+            Dictionary containing the winning configuration and best validation MAE.
 
         Raises:
             RuntimeError: If the coordinator rank aborts the tuning run.
@@ -235,7 +233,7 @@ class HyperparameterTuner:
             if action == "ABORT":
                 raise RuntimeError("Optuna tuning aborted on rank 0.")
 
-            def worker_epoch_callback(epoch, val_loss):
+            def worker_epoch_callback(epoch, val_mae):
                 prune = broadcast_object(False, self.dist_ctx, src=0)
                 if prune:
                     raise optuna.TrialPruned()
@@ -261,7 +259,7 @@ class HyperparameterTuner:
             current_seed: Deterministic seed controlling sampling and per-trial initialization.
 
         Returns:
-            Dictionary containing 'best_config' (dict) and 'best_val_loss' (float).
+            Dictionary containing 'best_config' (dict) and 'best_val_mae' (float).
         """
         if self.dist_ctx is not None and self.dist_ctx.is_distributed and not self.dist_ctx.is_main:
             return self._run_worker_loop(current_seed)
@@ -277,7 +275,7 @@ class HyperparameterTuner:
             total_budget = self.tuning_space.n_trials
             n_to_run = max(0, total_budget - finished)
         else:
-            total_budget = math.prod(len(v) for v in search_space.values())
+            total_budget = math.prod(len(v.grid_values()) for v in search_space.values())
             n_to_run = 0 if finished >= total_budget else None
 
         pruner_label = "MedianPruner" if self.tuning_space.use_pruner else "disabled"
@@ -289,12 +287,12 @@ class HyperparameterTuner:
             cfg = self._suggest_params(trial, search_space)
             broadcast_object(("RUN", trial.number, cfg), self.dist_ctx, src=0)
 
-            def epoch_callback(epoch, val_loss):
-                trial.report(val_loss, step=epoch)
+            def epoch_callback(epoch, val_mae):
+                trial.report(val_mae, step=epoch)
                 prune = bool(self.tuning_space.use_pruner and trial.should_prune())
                 prune = broadcast_object(prune, self.dist_ctx, src=0)
                 if prune:
-                    print(f"Trial {trial.number + 1}/{total_budget} pruned at epoch {epoch + 1} (val_loss={val_loss:.4f})")
+                    print(f"Trial {trial.number + 1}/{total_budget} pruned at epoch {epoch + 1} (val_mae={val_mae:.4f})")
                     raise optuna.TrialPruned()
 
             score = self._evaluate_config(
@@ -303,7 +301,7 @@ class HyperparameterTuner:
                 current_seed,
                 epoch_callback=epoch_callback,
             )
-            print(f"Trial {trial.number + 1}/{total_budget} | Config: {cfg} | Val Loss: {score:.4f}")
+            print(f"Trial {trial.number + 1}/{total_budget} | Config: {cfg} | Val MAE: {score:.4f}")
             return score
 
         try:
@@ -319,13 +317,13 @@ class HyperparameterTuner:
         best_score = float(study.best_value)
         self._write_summary(study, current_seed)
 
-        print(f"\n[+] FINAL WINNER: {best_config} (Loss: {best_score:.4f})")
-        result = {"best_config": best_config, "best_val_loss": best_score}
+        print(f"\n[+] FINAL WINNER: {best_config} (Val MAE: {best_score:.4f})")
+        result = {"best_config": best_config, "best_val_mae": best_score}
         broadcast_object(("DONE", -1, result), self.dist_ctx, src=0)
         return result
 
     def _evaluate_config(self, cfg, trial_id, current_seed, epoch_callback=None):
-        """Trains a single trial configuration and returns its best validation loss.
+        """Trains a single trial configuration and returns its best validation MAE.
 
         Applies trial-specific epoch and patience caps, invokes an optional per-epoch callback
         for pruning, and releases model memory and CUDA cache after the trial ends.
@@ -334,10 +332,10 @@ class HyperparameterTuner:
             cfg: Candidate hyperparameter dictionary for this trial.
             trial_id: Identifier used to segregate trial checkpoint directories.
             current_seed: Deterministic seed used to initialize the trial run.
-            epoch_callback: Optional callable invoked at the end of each epoch with (epoch, val_loss).
+            epoch_callback: Optional callable invoked at the end of each epoch with (epoch, val_mae).
 
         Returns:
-            Lowest validation loss achieved during the trial.
+            Lowest validation MAE (story points) achieved during the trial.
         """
         trial_model_cfg = replace(
             self.base_model_cfg,
@@ -366,7 +364,7 @@ class HyperparameterTuner:
                 epoch_callback=epoch_callback,
                 is_tuning_trial=True,
             )
-            return metrics["best_val_loss"]
+            return metrics["val_mae"]
         finally:
             if model is not None:
                 del model
@@ -375,12 +373,12 @@ class HyperparameterTuner:
                 torch.cuda.empty_cache()
 
 
-def _find_final_checkpoint(model_cfg, train_cfg):
-    """Finds the checkpoint of an interrupted final training that used exactly this configuration.
+def find_resume_checkpoint(model_cfg, train_cfg):
+    """Finds the checkpoint of an interrupted training that used exactly this configuration.
 
     Args:
         model_cfg: Model configuration with a resolved run_dir.
-        train_cfg: Training configuration holding the winning hyperparameters.
+        train_cfg: Training configuration of the run.
 
     Returns:
         Path of the newest matching checkpoint, or None if training must start from the beginning.
@@ -488,9 +486,9 @@ def tune_and_fit(
             setattr(train_cfg, key, value)
 
     if dist_ctx is None or dist_ctx.is_main:
-        print(f"[*] Tuning finished | best val loss {tune_res['best_val_loss']:.4f} | config: {best}")
+        print(f"[*] Tuning finished | best val MAE {tune_res['best_val_mae']:.4f} | config: {best}")
     is_main = dist_ctx is None or dist_ctx.is_main
-    model_cfg.resume_path = broadcast_object(_find_final_checkpoint(model_cfg, train_cfg) if is_main else None, dist_ctx, src=0)
+    model_cfg.resume_path = broadcast_object(find_resume_checkpoint(model_cfg, train_cfg) if is_main else None, dist_ctx, src=0)
     result = fit(
         train_stories=train_stories,
         train_points=train_points,

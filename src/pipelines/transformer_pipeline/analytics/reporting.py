@@ -26,6 +26,11 @@ def _clean_value(val):
     return val
 
 
+def _format_interval(interval, spec, unit=""):
+    """Formats a [lower, upper] interval, or '-' when there is none."""
+    return f"[{interval[0]:{spec}}{unit}, {interval[1]:{spec}}{unit}]" if interval else "-"
+
+
 def default_run_dir(model_name, seed=None):
     """Generates a filesystem-safe run directory path under results/ for the given model.
 
@@ -70,7 +75,7 @@ def write_run_config(
     os.makedirs(run_dir, exist_ok=True)
     validation = {
         "best_epoch": trainer_metrics.get("best_epoch"),
-        "best_val_loss": trainer_metrics.get("best_val_loss"),
+        "best_epoch_val_loss": trainer_metrics.get("val_loss"),
         "best_epoch_val_mae": trainer_metrics.get("val_mae"),
         "best_epoch_val_mae_rank": trainer_metrics.get("val_mae_rank"),
     }
@@ -127,13 +132,13 @@ def write_test_tables(run_dir, test_metrics, model_cfg=None, train_cfg=None, tes
     lines.extend([
         "## Prediction Metrics",
         "",
-        "| Metric | Value |",
-        "| --- | --- |",
-        f"| Samples (n) | {test_metrics['n']} |",
-        f"| MAE | {test_metrics['mae']:.4f} |",
-        f"| MdAE | {test_metrics['mdae']:.4f} |",
-        f"| Macro-MAE | {test_metrics['macro_mae']:.4f} |",
-        f"| Prediction Std Dev | {test_metrics['pred_std']:.4f} |",
+        "| Metric | Value | 95% CI |",
+        "| --- | --- | --- |",
+        f"| Samples (n) | {test_metrics['n']} | - |",
+        f"| MAE | {test_metrics['mae']:.4f} | {_format_interval(test_metrics['mae_ci'], '.4f')} |",
+        f"| MdAE | {test_metrics['mdae']:.4f} | - |",
+        f"| Macro-MAE | {test_metrics['macro_mae']:.4f} | - |",
+        f"| Prediction Std Dev | {test_metrics['pred_std']:.4f} | - |",
     ])
 
     if "baseline_median_mae" in test_metrics:
@@ -141,13 +146,29 @@ def write_test_tables(run_dir, test_metrics, model_cfg=None, train_cfg=None, tes
             "",
             "## Baseline Comparison",
             "",
-            "| Metric | Value |",
-            "| --- | --- |",
-            f"| Median Baseline MAE | {test_metrics['baseline_median_mae']:.4f} |",
-            f"| Mean Baseline MAE | {test_metrics['baseline_mean_mae']:.4f} |",
-            f"| Improvement vs. Median (%) | {test_metrics['improvement_vs_median_pct']:+.2f}% |",
-            f"| Standardized Accuracy (SA %) | {test_metrics['sa']:.2f}% |",
+            "| Metric | Value | 95% CI |",
+            "| --- | --- | --- |",
+            f"| Median Baseline MAE | {test_metrics['baseline_median_mae']:.4f} | - |",
+            f"| Mean Baseline MAE | {test_metrics['baseline_mean_mae']:.4f} | - |",
+            f"| Improvement vs. Median (%) | {test_metrics['improvement_vs_median_pct']:+.2f}% | {_format_interval(test_metrics.get('improvement_vs_median_ci'), '+.2f', '%')} |",
+            f"| Standardized Accuracy (SA %) | {test_metrics['sa']:.2f}% | - |",
         ])
+    lines.extend(["", "95% CI: where the value would plausibly fall with other test stories. An improvement whose interval includes 0% is not established."])
+
+    if "interval_coverage_pct" in test_metrics:
+        target = f"{test_metrics['interval_target_pct']:.0f}%"
+        lines.extend([
+            "",
+            "## Prediction Intervals",
+            "",
+            f"| {target} Intervals | Stories Covered | 95% CI | Mean Width ({test_metrics['interval_max_width']} scale values) |",
+            "| --- | --- | --- | --- |",
+            f"| Model | {test_metrics['interval_coverage_pct']:.2f}% | {_format_interval(test_metrics['interval_coverage_ci'], '.2f', '%')} | {test_metrics['interval_width']:.2f} |",
+        ])
+        if "fixed_interval" in test_metrics:
+            low, high = test_metrics["fixed_interval"]
+            lines.append(f"| Same range for every story ({low:g} to {high:g}) | {test_metrics['fixed_interval_coverage_pct']:.2f}% | - | {test_metrics['fixed_interval_width']:.2f} |")
+        lines.extend(["", f"The model's intervals are useful if they cover about {target} of the stories and are narrower than the fixed range."])
 
     tables_path = os.path.join(run_dir, "tables.md")
     with open(tables_path, "w", encoding="utf-8") as f:
@@ -264,3 +285,83 @@ def write_probing_tables(probing_dir, test_layers, best_mae_layer, model_cfg=Non
     with open(tables_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     return tables_path
+
+
+def write_ablation_json(output_dir, mode, source_weights, model_cfg, train_cfg, rows, completed_runs=None):
+    """Writes the baseline configuration and all ablation results to ablation_summary.json.
+
+    The file is replaced atomically, because interrupted training ablations continue from it.
+
+    Args:
+        output_dir: Directory where ablation_summary.json will be written.
+        mode: Ablation mode ('training' or 'inference').
+        source_weights: Checkpoint that supplied the baseline configuration.
+        model_cfg: Baseline model configuration dataclass.
+        train_cfg: Baseline training configuration dataclass.
+        rows: List of summary rows, starting with the baseline.
+        completed_runs: Optional dictionary of finished training runs, reused when the ablation is rerun.
+
+    Returns:
+        Path to the written ablation_summary.json file.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    record = {
+        "mode": mode,
+        "source_weights": source_weights,
+        "baseline_config": {**asdict(model_cfg), **asdict(train_cfg)},
+        "baseline": rows[0] if rows else None,
+        "ablations": rows[1:],
+    }
+    if completed_runs is not None:
+        record["completed_runs"] = completed_runs
+    output_path = os.path.join(output_dir, "ablation_summary.json")
+    with open(output_path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(_clean_value(record), f, indent=2)
+    os.replace(output_path + ".tmp", output_path)
+    return output_path
+
+
+def write_ablation_table(output_dir, mode, source_weights, rows):
+    """Formats the ablation results as a Markdown comparison table in ablation_table.md.
+
+    Args:
+        output_dir: Directory where ablation_table.md will be written.
+        mode: Ablation mode ('training' or 'inference').
+        source_weights: Checkpoint that supplied the baseline configuration.
+        rows: List of summary rows, starting with the baseline.
+
+    Returns:
+        Path to the written ablation_table.md file.
+    """
+    if mode == "training":
+        meaning = "The model was retrained without the component. **helps** = training without it gives a higher test MAE."
+        noise = "over the seeds"
+    else:
+        meaning = "The trained model was evaluated without the component. **helps** = the model relies on it: its test MAE rises without it."
+        noise = "over the choice of stories"
+    lines = [
+        f"# {mode.capitalize()} Ablation",
+        "",
+        f"- **Baseline:** `{source_weights}`",
+        f"- **Reading the table:** {meaning}",
+        f"- **Δ MAE:** ablation minus baseline in story points, with its 95% confidence interval {noise}.",
+        "- **unclear:** the interval of Δ Test MAE includes 0. **none:** the test errors are identical.",
+        "- **Many rows:** about 1 in 20 components without any effect still gets **helps** or **hurts** by chance.",
+        "",
+        "| Component | Change | Runs | Val MAE | Δ Val MAE | 95% CI | Test MAE | Δ Test MAE | 95% CI | Δ Test (%) | Contribution |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for i, row in enumerate(rows):
+        val, test = row["validation"], row["test"]
+        if i == 0:
+            lines.append(f"| **{row['name']}** | {row['description']} | {row['n_runs']} | {val['mae']:.4f} | - | - | {test['mae']:.4f} | - | - | - | - |")
+            continue
+        lines.append(
+            f"| {row['name']} | {row['description']} | {row['n_runs']} | {val['mae']:.4f} | {val['delta_mae']:+.4f} | {_format_interval(val['delta_mae_ci'], '+.4f')} "
+            f"| {test['mae']:.4f} | {test['delta_mae']:+.4f} | {_format_interval(test['delta_mae_ci'], '+.4f')} | {test['delta_mae_pct']:+.2f}% | {row['contribution']} |"
+        )
+
+    table_path = os.path.join(output_dir, "ablation_table.md")
+    with open(table_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return table_path

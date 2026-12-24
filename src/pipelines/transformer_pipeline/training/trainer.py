@@ -16,7 +16,7 @@ from src.pipelines.transformer_pipeline.dataset.collation import OrdinalDataColl
 from src.pipelines.transformer_pipeline.dataset.dataset import build_tokenizer, make_dataset
 from src.pipelines.transformer_pipeline.inference.predictor import TransformerPredictor
 from src.pipelines.transformer_pipeline.models.architecture import TransformerArchitecture
-from src.pipelines.transformer_pipeline.models.checkpoint import save_weights
+from src.pipelines.transformer_pipeline.models.checkpoint import save_calibration, save_weights
 from src.pipelines.transformer_pipeline.models.heads import transform_targets, invert_targets
 from src.pipelines.transformer_pipeline.training.losses import build_loss_fn
 from src.pipelines.transformer_pipeline.training.distributed import DistributedContext, setup_distributed, barrier, all_reduce_sum, gather_tensor, gather_objects, broadcast_object, wrap_model, unwrap_model, build_distributed_samplers, get_full_model_state_dict, get_full_state_dicts, load_full_model_state_dict, load_full_checkpoint
@@ -106,7 +106,7 @@ class TransformerTrainer:
       Phase B (epochs >= freeze_epochs): everything POTENTIALLY trains with LLRD param groups.
     
     The LR schedule is phase-aware: each phase gets its own warmup (warmup_ratio of the phase's steps); phase B then decays with a cosine over the steps that are actually 
-    left. The best epoch (lowest validation loss) is restored into the model when training ends.
+    left. The best epoch (lowest validation MAE in story points) is restored into the model when training ends.
     IMPORTANT: Phase B is only relevant given that one does not select: fully freezing the backbone
     """
     def __init__(
@@ -117,10 +117,11 @@ class TransformerTrainer:
         optimizer: torch.optim.Optimizer,
         model_cfg: ModelConfig,
         train_cfg: TrainingConfig,
-        device: str = "cuda" if torch.cuda.is_available() else "cpu",
+        device=None,
         dist_ctx=None,
         is_tuning_trial=False,
     ):
+        device = device or ("cuda" if torch.cuda.is_available() else "cpu") # Not a default argument: it would initialize CUDA on import, before the GPU selection
         self.dist_ctx = dist_ctx if dist_ctx is not None else DistributedContext(device=device)
         self.device = self.dist_ctx.device
         self.model = model if self.dist_ctx.is_distributed else model.to(self.device)
@@ -399,7 +400,7 @@ class TransformerTrainer:
         self.best_val_mae_points = meta.get("best_val_mae_points", float("inf"))
         self.best_val_mae_rank = meta.get("best_val_mae_rank", float("inf"))
         self.best_epoch = meta.get("best_epoch", -1)
-        self.early_stopping.best_loss = self.best_val_loss
+        self.early_stopping.best_loss = meta.get("early_stopping_best_loss", self.best_val_loss)
         self.early_stopping.counter = meta.get("early_stopping_counter", 0)
         self.history = list(meta.get("history", []))
         rng_states = meta.get("rng_states", [])
@@ -438,6 +439,7 @@ class TransformerTrainer:
                 "best_val_mae_rank": self.best_val_mae_rank,
                 "best_epoch": self.best_epoch,
                 "early_stopping_counter": self.early_stopping.counter,
+                "early_stopping_best_loss": self.early_stopping.best_loss,
                 "history": list(self.history),
                 "model_config": get_cfg() if get_cfg else None,
                 "model_cfg": asdict(self.model_cfg),
@@ -451,6 +453,19 @@ class TransformerTrainer:
             os.replace(tmp_path, latest_path) # Atomic: the previous checkpoint stays valid until this succeeds
             _remove_latest_checkpoints(self.checkpoint_dir, keep_path=latest_path)
         barrier(self.dist_ctx)
+
+    def _is_new_best(self, val):
+        """Checks whether an epoch beats the best one so far by validation MAE in story points.
+
+        Equal MAEs are common with the ordinal head, so ties are decided by the lower validation loss.
+
+        Args:
+            val: Validation metric dictionary of the epoch.
+
+        Returns:
+            True if the epoch is the new best.
+        """
+        return (val["mae_points"], val["loss"]) < (self.best_val_mae_points, self.best_val_loss)
 
     # ----------------------------------------------------------------- train
     def train(self, resume_path: Optional[str] = None, epoch_callback=None) -> Dict[str, Any]:
@@ -467,10 +482,10 @@ class TransformerTrainer:
         Returns:
             Dict[str, Any]: A telemetry dictionary summarizing the best epoch's performance, 
                 containing:
-                - 'best_val_loss' (float): The minimum validation True CORAL loss achieved.
+                - 'val_loss' (float): Validation loss of the best epoch.
                 - 'val_mae' (float): Mean Absolute Error in actual story points for the best epoch.
                 - 'val_mae_rank' (float): Mean Absolute Error in ordinal scale steps for the best epoch.
-                - 'best_epoch' (int): The 1-based index of the epoch where the lowest validation loss occurred.
+                - 'best_epoch' (int): The 1-based index of the epoch with the lowest validation MAE in story points.
         """
         start_epoch = 0
         if resume_path:
@@ -551,10 +566,10 @@ class TransformerTrainer:
                     )
 
             if epoch_callback is not None:
-                epoch_callback(epoch, val["loss"])
+                epoch_callback(epoch, val["mae_points"])
 
-            if val["loss"] < self.best_val_loss:
-                self.best_val_loss = val["loss"]
+            if self._is_new_best(val):
+                self.best_val_loss = val["loss"] # Loss of the best epoch, not necessarily the lowest loss
                 self.best_val_mae_points = val["mae_points"]
                 self.best_val_mae_rank = val["mae_rank"]
                 self.best_epoch = epoch
@@ -593,7 +608,7 @@ class TransformerTrainer:
         barrier(self.dist_ctx)
 
         return {
-            "best_val_loss": self.best_val_loss,
+            "val_loss": self.best_val_loss,
             "val_mae": self.best_val_mae_points,   # NOTE: now story points, was ranks
             "val_mae_rank": self.best_val_mae_rank,
             "best_epoch": self.best_epoch + 1,     # 1-based
@@ -786,6 +801,8 @@ def fit(
         )
         val_eval = predictor.evaluate(val_stories, val_points, train_points)
         metrics["validation_metrics"] = val_eval
+        predictor.calibrate(val_stories, val_points)
+        save_calibration(best_model_path, predictor.calibration_scores)
 
         trainer_summary = {
             k: v for k, v in metrics.items()
@@ -805,6 +822,7 @@ def fit(
 
         if test_stories is not None and test_points is not None:
             test_eval = predictor.evaluate(test_stories, test_points, train_points)
+            test_eval.update(predictor.evaluate_intervals(test_stories, test_points, train_points))
             metrics["test_metrics"] = test_eval
             write_test_tables(
                 run_dir=model_cfg.run_dir,
