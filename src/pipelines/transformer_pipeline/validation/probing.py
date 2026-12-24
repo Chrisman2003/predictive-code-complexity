@@ -9,7 +9,8 @@ from sklearn.metrics import log_loss
 from sklearn.preprocessing import StandardScaler
 from src.pipelines.transformer_pipeline.analytics.plotting import save_probing_plots
 from src.pipelines.transformer_pipeline.analytics.reporting import default_run_dir, write_probing_json, write_probing_tables
-from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, ProbingConfig
+from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig
+from src.pipelines.transformer_pipeline.validation.config import ProbingConfig
 from src.pipelines.transformer_pipeline.dataset.collation import OrdinalDataCollator
 from src.pipelines.transformer_pipeline.dataset.dataset import build_tokenizer, make_dataset
 from src.pipelines.transformer_pipeline.models.architecture import TransformerArchitecture

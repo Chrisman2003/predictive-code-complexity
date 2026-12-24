@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -9,6 +10,7 @@ from typing import Dict, List, Optional
 # percentage, and less than this fraction of its memory is in use.
 IDLE_UTILIZATION_PCT = 10
 IDLE_MEMORY_FRACTION = 0.05
+POLL_INTERVAL_SECONDS = 30
 
 
 @dataclass
@@ -82,42 +84,47 @@ def query_gpus() -> Optional[List[GpuStatus]]:
     return gpus
 
 
-def select_gpus(num_gpus: int) -> Optional[List[int]]:
-    """Picks the `num_gpus` least-loaded GPUs on this node and exposes only them via CUDA_VISIBLE_DEVICES.
+def select_gpus(num_gpus, poll_interval=POLL_INTERVAL_SECONDS):
+    """Picks `num_gpus` idle GPUs on this node and exposes only them via CUDA_VISIBLE_DEVICES.
 
-    Idle GPUs are always preferred; if not enough are idle, the least busy remaining GPUs fill the
-    gap (with a warning). Must run before CUDA is initialized in this process; torchrun workers
-    inherit the resulting environment. A CUDA_VISIBLE_DEVICES set by the user is respected as-is.
+    Only idle GPUs are ever selected. When fewer than `num_gpus` idle GPUs are available, the
+    call waits and retries every `poll_interval` seconds until enough become free. Must run
+    before CUDA is initialized in this process; torchrun workers inherit the resulting
+    environment. A CUDA_VISIBLE_DEVICES set by the user is respected as-is.
 
     Args:
-        num_gpus: Number of GPUs the run needs.
+        num_gpus (int): Number of idle GPUs the run needs.
+        poll_interval (int): Seconds to wait before re-checking GPU availability.
 
     Returns:
-        The selected nvidia-smi GPU indices, or None if selection was skipped.
+        Optional[List[int]]: The selected nvidia-smi GPU indices, or None if selection was skipped.
+
+    Raises:
+        RuntimeError: If `num_gpus` exceeds the total number of GPUs on this node.
     """
     if os.environ.get("CUDA_VISIBLE_DEVICES"):
         print(f"[*] Using GPUs from CUDA_VISIBLE_DEVICES={os.environ['CUDA_VISIBLE_DEVICES']}")
         return None
 
-    gpus = query_gpus()
-    if not gpus:
-        return None
+    while True:
+        gpus = query_gpus()
+        if not gpus:
+            return None
 
-    if num_gpus > len(gpus):
-        raise RuntimeError(f"{num_gpus} GPU(s) requested but this node only has {len(gpus)}.")
+        if num_gpus > len(gpus):
+            raise RuntimeError(f"{num_gpus} GPU(s) requested but this node only has {len(gpus)}.")
 
-    ranked = sorted(gpus, key=lambda g: (not g.is_idle, g.num_processes, g.utilization_pct, g.memory_fraction))
-    chosen = sorted(ranked[:num_gpus], key=lambda g: g.index)
+        idle = [g for g in gpus if g.is_idle]
+        if len(idle) >= num_gpus:
+            ranked = sorted(idle, key=lambda g: (g.utilization_pct, g.memory_fraction, g.index))
+            chosen = sorted(ranked[:num_gpus], key=lambda g: g.index)
+            # Match CUDA's device numbering to nvidia-smi's so the printed indices are the real ones.
+            os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(g.index) for g in chosen)
+            print(f"[*] Selected GPU(s) {os.environ['CUDA_VISIBLE_DEVICES']}: "
+                  + ", ".join(f"{g.index}={g.name}" for g in chosen))
+            return [g.index for g in chosen]
 
-    busy = [g for g in chosen if not g.is_idle]
-    if busy:
-        print(f"[!] Only {num_gpus - len(busy)} idle GPU(s) available; also using busy GPU(s): "
-              + ", ".join(f"{g.index} ({g.utilization_pct}% util, {g.memory_used_mib}/{g.memory_total_mib} MiB, "
-                          f"{g.num_processes} proc)" for g in busy))
-
-    # Match CUDA's device numbering to nvidia-smi's so the printed indices are the real ones.
-    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(g.index) for g in chosen)
-    print(f"[*] Selected GPU(s) {os.environ['CUDA_VISIBLE_DEVICES']}: "
-          + ", ".join(f"{g.index}={g.name}" for g in chosen))
-    return [g.index for g in chosen]
+        print(f"[*] Waiting for {num_gpus} idle GPU(s) ({len(idle)}/{len(gpus)} currently idle); "
+              f"retrying in {poll_interval}s...", flush=True)
+        time.sleep(poll_interval)

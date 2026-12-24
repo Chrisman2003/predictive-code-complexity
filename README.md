@@ -51,7 +51,7 @@ accelerate estimate-memory "HuggingFace model path"
   --> Usergrid Project
 
 # TRAINING - EXAMPLE PROMPT [HOMEONE]:
-# The most idle GPU on the node is selected automatically.
+# An idle GPU on the node is selected automatically (waits and retries every 30s if none are idle).
 predict-complexity predict \
   --train \
   --train-data data/Apache/NEWMESOS/train.json \
@@ -61,7 +61,7 @@ predict-complexity predict \
   --seed 0
 
 # MULTI-GPU TRAINING - EXAMPLE PROMPT (NCCL):
-# --gpus N picks the N most idle GPUs and starts one worker per GPU.
+# --gpus N picks N idle GPUs (waiting and retrying every 30s until enough are free) and starts one worker per GPU.
 # --distributed defaults to ddp; use fsdp for models that do not fit on one GPU.
 # Setting CUDA_VISIBLE_DEVICES yourself overrides the automatic selection.
 predict-complexity predict \

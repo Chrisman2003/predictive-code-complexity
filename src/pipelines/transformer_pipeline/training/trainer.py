@@ -3,6 +3,7 @@ import math
 import os
 import random
 import time
+from dataclasses import asdict
 import numpy as np
 import torch
 from typing import Any, Dict, List, Optional, Tuple
@@ -18,7 +19,7 @@ from src.pipelines.transformer_pipeline.models.architecture import TransformerAr
 from src.pipelines.transformer_pipeline.models.checkpoint import save_weights
 from src.pipelines.transformer_pipeline.models.heads import transform_targets, invert_targets
 from src.pipelines.transformer_pipeline.training.losses import build_loss_fn
-from src.pipelines.transformer_pipeline.training.distributed import DistributedContext, setup_distributed, barrier, all_reduce_sum, gather_tensor, broadcast_object, wrap_model, unwrap_model, build_distributed_samplers, get_full_model_state_dict, get_full_state_dicts, load_full_model_state_dict, load_full_checkpoint
+from src.pipelines.transformer_pipeline.training.distributed import DistributedContext, setup_distributed, barrier, all_reduce_sum, gather_tensor, gather_objects, broadcast_object, wrap_model, unwrap_model, build_distributed_samplers, get_full_model_state_dict, get_full_state_dicts, load_full_model_state_dict, load_full_checkpoint
 from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, DistributedConfig
 
 
@@ -347,6 +348,30 @@ class TransformerTrainer:
         }
 
     # ----------------------------------------------------------- checkpoints
+    def _get_rng_state(self):
+        """Captures this rank's random state (dropout and batch shuffling).
+
+        Returns:
+            Dictionary of generator states, consumed by _set_rng_state.
+        """
+        return {
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+            "loader": self.train_loader.generator.get_state() if self.train_loader.generator is not None else None,
+        }
+
+    def _set_rng_state(self, state):
+        """Restores this rank's random state so a resumed run continues like an uninterrupted one.
+
+        Args:
+            state: Dictionary produced by _get_rng_state.
+        """
+        torch.set_rng_state(state["torch"].cpu()) # Generators only accept CPU tensors
+        if state["cuda"] is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state(state["cuda"].cpu())
+        if state["loader"] is not None and self.train_loader.generator is not None:
+            self.train_loader.generator.set_state(state["loader"].cpu())
+
     def resume_from_checkpoint(self, checkpoint_path: str) -> int:
         """Restores model, optimizer, and early-stopping state from a saved checkpoint.
 
@@ -377,6 +402,11 @@ class TransformerTrainer:
         self.early_stopping.best_loss = self.best_val_loss
         self.early_stopping.counter = meta.get("early_stopping_counter", 0)
         self.history = list(meta.get("history", []))
+        rng_states = meta.get("rng_states", [])
+        if len(rng_states) == self.dist_ctx.world_size:
+            self._set_rng_state(rng_states[self.dist_ctx.rank])
+        elif self.dist_ctx.is_main:
+            print("[!] Checkpoint has no random state for this number of GPUs; shuffling and dropout will differ from an uninterrupted run.")
 
         resumed_epoch = meta["epoch"] + 1
         if self.dist_ctx.is_main:
@@ -386,13 +416,15 @@ class TransformerTrainer:
     def _save_latest(self, epoch: int, val: Dict[str, float]) -> None:
         """Saves the latest training checkpoint to enable mid-run resumption.
 
-        Serializes the current epoch, model weights, optimizer state, step counter, best validation metrics, early-stopping counter, and model architecture metadata.
+        Serializes the current epoch, model weights, optimizer state, step counter, best validation metrics, early-stopping counter, random states, and the full 
+        model and training configuration. The file is written atomically, so an interrupted save never leaves a broken checkpoint.
 
         Args:
             epoch (int): The 0-based index of the epoch that just completed.
             val (Dict[str, float]): Validation metric dictionary from the completed epoch.
         """
         model_sd, optim_sd = get_full_state_dicts(self.model, self.optimizer, self.dist_ctx)
+        rng_states = gather_objects(self._get_rng_state(), self.dist_ctx)
         if self.dist_ctx.is_main:
             get_cfg = getattr(unwrap_model(self.model), "get_init_config", None)
             checkpoint = {
@@ -408,10 +440,15 @@ class TransformerTrainer:
                 "early_stopping_counter": self.early_stopping.counter,
                 "history": list(self.history),
                 "model_config": get_cfg() if get_cfg else None,
+                "model_cfg": asdict(self.model_cfg),
+                "train_cfg": asdict(self.train_cfg),
+                "rng_states": rng_states,
             }
             timestamp = time.strftime("%Y-%m-%d_%H.%M.%S")
             latest_path = os.path.join(self.checkpoint_dir, f"checkpoint_latest_{timestamp}.pt")
-            torch.save(checkpoint, latest_path)
+            tmp_path = os.path.join(self.checkpoint_dir, "checkpoint_latest.tmp")
+            torch.save(checkpoint, tmp_path)
+            os.replace(tmp_path, latest_path) # Atomic: the previous checkpoint stays valid until this succeeds
             _remove_latest_checkpoints(self.checkpoint_dir, keep_path=latest_path)
         barrier(self.dist_ctx)
 
@@ -530,7 +567,8 @@ class TransformerTrainer:
                     barrier(self.dist_ctx)
 
             stop = self.early_stopping.check(val["loss"])
-            self._save_latest(epoch, val)  # after early_stopping.check so the counter is current
+            if not self.is_tuning_trial: # Interrupted trials restart from scratch, so they need no resume checkpoint
+                self._save_latest(epoch, val)  # after early_stopping.check so the counter is current
 
             if stop:
                 if self.dist_ctx.is_main:
@@ -550,7 +588,7 @@ class TransformerTrainer:
             if self.dist_ctx.is_main:
                 print(f"[+] Restored best weights (epoch {self.best_epoch + 1}) from {best_path}")
 
-        if self.dist_ctx.is_main:
+        if self.dist_ctx.is_main and not self.is_tuning_trial:
             _remove_latest_checkpoints(self.checkpoint_dir)
         barrier(self.dist_ctx)
 

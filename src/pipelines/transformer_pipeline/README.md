@@ -59,7 +59,7 @@ Training, validation and test files are JSON (or JSONL / CSV) with one record pe
 ## Training protocol
 1. **Phase A, frozen backbone.** For the first `--freeze-epochs` epochs only the randomly initialised head trains. The backbone runs in eval mode, so dropout does not add noise to its features.
 2. **Phase B, full fine-tuning.** The backbone is unfrozen. Learning rates use **layer-wise decay (LLRD)**: the head has its own rate, the top transformer block gets the backbone rate, and each lower block gets a smaller one, with the embeddings lowest. This protects the pretrained lower layers. Biases and normalisation weights get no weight decay.
-3. **Schedule.** Each phase has its own linear warmup (a fraction of that phase's steps). Phase B then follows a cosine decay to zero over the remaining steps. The freeze state is derived from the epoch number, so a resumed run is always correct.
+3. **Schedule.** Each phase has its own linear warmup (a fraction of that phase's steps). Phase B then follows a cosine decay to zero over the remaining steps. The freeze state is derived from the epoch number, so a resumed run is always correct. `--resume-path` reuses the hyperparameters saved in the checkpoint; explicitly passed flags override them.
 4. **Early stopping and model selection.** Training stops when validation loss has not improved for `--patience` epochs. The weights of the **best epoch** (lowest validation loss) are restored before saving, not the last epoch's.
 5. **Diagnostics.** Each epoch prints train/validation loss, validation MAE in story points and in ranks, and the spread of the predictions. A warning appears if predictions collapse to a single value.
 
@@ -81,7 +81,7 @@ Every training or tuning run writes its artifacts into a single directory under 
 |---|---|
 | `results/<model>/` | one folder per model (or `--run-dir`) |
 | `.../checkpoints/best_model.pt` | single final self-contained checkpoint (stores architecture, configs, scale, tokenizer name, max length) |
-| `.../checkpoints/checkpoint_latest_<timestamp>.pt` | rolling resume checkpoint written during tuning/training; **deleted automatically** when tuning or training completes cleanly |
+| `.../checkpoints/checkpoint_latest_<timestamp>.pt` | rolling resume checkpoint written after every training epoch (weights, optimizer, random state, configuration); **deleted automatically** when training completes cleanly |
 | `.../plots/loss_curve.png` | train vs. validation loss across epochs with best-epoch marker |
 | `.../plots/val_mae_curve.png` | validation story-point MAE (plus rank MAE for `coral`) across epochs with best-epoch marker |
 | `.../run_config.json` | hyperparameters, distributed settings, validation pass metrics, and per-epoch history |
@@ -98,9 +98,9 @@ Checkpoints written before version 3 use an incompatible structure and cannot be
   - `grid`: Exhaustive Cartesian search (`GridSampler`) over all discrete candidate lists (`--n-trials` is ignored).
 - **Fine-tuning-aware space:** `backbone_lr` is automatically omitted when `--fine-tune fullfreeze` is active.
 - **Pruning (`--tune-pruner`):** Enables Optuna's `MedianPruner` to report validation loss after each epoch and terminate unpromising trials early.
-- **Resumable SQLite storage (`--tune-sqlite`):** Persists trials to a temporary SQLite database under `<run_dir>/checkpoints/` so an interrupted tuning run resumes from the last finished trial. On successful completion, `tuning_summary.json` is written and the temporary SQLite database is deleted automatically.
+- **Resumable SQLite storage (`--tune-sqlite`):** Persists trials to a temporary SQLite database under `<run_dir>/checkpoints/` so rerunning the same command resumes after the last finished trial. If the final training is interrupted, rerunning the same command skips tuning and continues that training from its checkpoint. The database is deleted automatically once the final training completes.
 
-During tuning, only a single rolling `checkpoints/checkpoint_latest.pt` is written (no per-trial folders or trial `best_model.pt` files). After tuning completes, the winning configuration is retrained with the full epoch and patience settings and only the final `checkpoints/best_model.pt` is kept.
+Tuning trials write no checkpoints; an interrupted trial restarts from its first epoch. After tuning completes, the winning configuration is retrained with the full epoch and patience settings and only the final `checkpoints/best_model.pt` is kept.
 
 
 ## Layer-wise probing

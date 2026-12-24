@@ -3,11 +3,12 @@ import glob
 import json
 import math
 import os
-from dataclasses import replace
+from dataclasses import asdict, replace
 import optuna
 import torch
 from src.pipelines.transformer_pipeline.analytics.reporting import default_run_dir
 from src.pipelines.transformer_pipeline.dataset.dataset import build_tokenizer, make_dataset
+from src.pipelines.transformer_pipeline.models.checkpoint import load_resume_config
 from src.pipelines.transformer_pipeline.training.trainer import TransformerTrainer, fit
 from src.pipelines.transformer_pipeline.training.distributed import broadcast_object
 
@@ -18,8 +19,9 @@ LOG_FLOAT_PARAMS = {"head_lr", "backbone_lr", "weight_decay"}
 class HyperparameterTuner:
     """Optuna-backed hyperparameter tuner supporting TPE and exhaustive Grid Search.
 
-    Supports optional median pruning between epochs, SQLite-backed trial resumption with
-    automatic database cleanup on completion, and multi-GPU trial synchronization.
+    Supports optional median pruning between epochs, SQLite-backed trial resumption, and
+    multi-GPU trial synchronization. The database is kept until cleanup() is called, so a crash
+    during the final training does not discard the finished trials.
     """
     def __init__(
         self,
@@ -44,6 +46,7 @@ class HyperparameterTuner:
         self.dist_ctx = dist_ctx
         self.output_dir = self.tuning_space.tuning_dir or self.base_model_cfg.run_dir or os.path.join("results", "tuning")
         self.checkpoints_dir = os.path.join(self.output_dir, "checkpoints")
+        self.storage, self.sqlite_path = None, None # Set on the coordinator rank when SQLite persistence is enabled
 
     def _suggest_params(self, trial, search_space):
         """Samples one hyperparameter configuration for the given Optuna trial.
@@ -159,13 +162,12 @@ class HyperparameterTuner:
 
         return study, storage, sqlite_path
 
-    def _cleanup_sqlite(self, storage, sqlite_path):
-        """Closes the SQLite storage engine and removes the database file and sidecar files.
+    def cleanup(self):
+        """Removes the temporary SQLite database once the final training has finished.
 
-        Args:
-            storage: Optuna RDBStorage instance backing the completed study.
-            sqlite_path: Filesystem path to the temporary SQLite database file.
+        Does nothing for in-memory studies and on worker ranks.
         """
+        storage, sqlite_path = self.storage, self.sqlite_path
         if storage is not None and hasattr(storage, "engine"):
             storage.engine.dispose()
         if not sqlite_path:
@@ -252,8 +254,8 @@ class HyperparameterTuner:
         """Runs Optuna hyperparameter optimization and returns the winning configuration.
 
         Dispatches worker ranks into a synchronized evaluation loop under distributed training.
-        Preserves the SQLite database on interruption so tuning can resume, and deletes it only
-        after the study finishes and the summary JSON is saved.
+        Preserves the SQLite database so interrupted tuning can resume and a crash during the
+        final training does not repeat any trials; cleanup() deletes it afterwards.
 
         Args:
             current_seed: Deterministic seed controlling sampling and per-trial initialization.
@@ -266,6 +268,7 @@ class HyperparameterTuner:
 
         search_space = self.tuning_space.get_search_space(self.base_train_cfg.fine_tune)
         study, storage, sqlite_path = self._build_study(search_space, current_seed)
+        self.storage, self.sqlite_path = storage, sqlite_path
 
         finished_states = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED)
         finished = sum(1 for t in study.trials if t.state in finished_states)
@@ -315,11 +318,6 @@ class HyperparameterTuner:
         best_config = dict(study.best_params)
         best_score = float(study.best_value)
         self._write_summary(study, current_seed)
-        if self.tuning_space.use_sqlite:
-            self._cleanup_sqlite(storage, sqlite_path)
-        for stale_latest in glob.glob(os.path.join(self.checkpoints_dir, "checkpoint_latest*.pt")):
-            if os.path.exists(stale_latest):
-                os.remove(stale_latest)
 
         print(f"\n[+] FINAL WINNER: {best_config} (Loss: {best_score:.4f})")
         result = {"best_config": best_config, "best_val_loss": best_score}
@@ -344,7 +342,7 @@ class HyperparameterTuner:
         trial_model_cfg = replace(
             self.base_model_cfg,
             seed=current_seed,
-            run_dir=self.output_dir, # Share one rolling checkpoint_latest.pt across trials
+            run_dir=self.output_dir,
             resume_path=None,
         )
         trial_train_cfg = replace(
@@ -377,6 +375,24 @@ class HyperparameterTuner:
                 torch.cuda.empty_cache()
 
 
+def _find_final_checkpoint(model_cfg, train_cfg):
+    """Finds the checkpoint of an interrupted final training that used exactly this configuration.
+
+    Args:
+        model_cfg: Model configuration with a resolved run_dir.
+        train_cfg: Training configuration holding the winning hyperparameters.
+
+    Returns:
+        Path of the newest matching checkpoint, or None if training must start from the beginning.
+    """
+    wanted_model = {k: v for k, v in asdict(model_cfg).items() if k not in ("run_dir", "resume_path")}
+    pattern = os.path.join(model_cfg.run_dir, "checkpoints", "checkpoint_latest*.pt")
+    for path in sorted(glob.glob(pattern), reverse=True):
+        if load_resume_config(path) == (wanted_model, asdict(train_cfg)):
+            return path
+    return None
+
+
 def tune_and_fit(
     train_stories,
     train_points,
@@ -398,7 +414,8 @@ def tune_and_fit(
     """Optionally runs Optuna hyperparameter tuning before training the final model.
 
     Updates the training configuration in place with the winning trial's parameters and then
-    performs a full training run using the same output directory under results/.
+    performs a full training run using the same output directory under results/. Continues an
+    interrupted final training if its checkpoint matches the winning configuration.
 
     Args:
         train_stories: Training user story texts.
@@ -472,7 +489,9 @@ def tune_and_fit(
 
     if dist_ctx is None or dist_ctx.is_main:
         print(f"[*] Tuning finished | best val loss {tune_res['best_val_loss']:.4f} | config: {best}")
-    return fit(
+    is_main = dist_ctx is None or dist_ctx.is_main
+    model_cfg.resume_path = broadcast_object(_find_final_checkpoint(model_cfg, train_cfg) if is_main else None, dist_ctx, src=0)
+    result = fit(
         train_stories=train_stories,
         train_points=train_points,
         val_stories=val_stories,
@@ -488,6 +507,8 @@ def tune_and_fit(
         test_points=test_points,
         test_data_path=test_data_path,
     )
+    tuner.cleanup() # Only after the final training, so a crash there keeps all finished trials
+    return result
 
 
 HyperparameterTuner.tune_and_fit = staticmethod(tune_and_fit)

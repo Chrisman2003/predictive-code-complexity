@@ -121,6 +121,23 @@ def gather_tensor(tensor, ctx):
     return torch.cat(gathered, dim=0)
 
 
+def gather_objects(obj, ctx):
+    """Collects one picklable Python object from every rank.
+
+    Args:
+        obj: Local object to share with all workers.
+        ctx: Active DistributedContext.
+
+    Returns:
+        List of the objects in rank order (a single-element list outside distributed runs).
+    """
+    if ctx is None or not ctx.is_distributed:
+        return [obj]
+    gathered = [None for _ in range(ctx.world_size)]
+    dist.all_gather_object(gathered, obj)
+    return gathered
+
+
 def broadcast_object(obj, ctx, src=0):
     """Broadcasts a picklable Python object from the source rank to all workers.
 

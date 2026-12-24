@@ -14,11 +14,13 @@ from src.pipelines.transformer_pipeline.dataset import (
 )
 from src.pipelines.transformer_pipeline.analytics import write_test_tables
 from src.pipelines.transformer_pipeline.inference import TransformerPredictor
+from src.pipelines.transformer_pipeline.models import load_resume_config
 from src.pipelines.transformer_pipeline.training import tune_and_fit, setup_distributed, cleanup_distributed
 from src.pipelines.transformer_pipeline.training.distributed import select_gpus
 from src.pipelines.transformer_pipeline.validation import run_probing
 from src.pipelines.ranking_pipeline.pipeline import run_ranking_pipeline
-from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace, DistributedConfig, ProbingConfig
+from src.pipelines.transformer_pipeline.config import ModelConfig, TrainingConfig, TuningSearchSpace, DistributedConfig
+from src.pipelines.transformer_pipeline.validation.config import ProbingConfig
 
 
 def print_metrics(title: str, m: Dict[str, float]) -> None:
@@ -70,12 +72,17 @@ def prepare_gpus(args: argparse.Namespace) -> None:
         args.distributed = "ddp"
 
 
-def launch_torchrun(nproc: int) -> None:
-    """Re-launches the current CLI invocation under torchrun with one worker per GPU."""
+def launch_torchrun(nproc, strategy):
+    """Re-launches the current CLI invocation under torchrun with one worker per GPU.
+
+    Args:
+        nproc: Number of worker processes to start.
+        strategy: Resolved distributed strategy, passed on so that defaults also reach the workers.
+    """
     from torch.distributed.run import main as torchrun_main
 
     print(f"[*] Launching {nproc} NCCL worker processes via torchrun")
-    torchrun_main(["--standalone", f"--nproc-per-node={nproc}", "-m", "src", *sys.argv[1:]])
+    torchrun_main(["--standalone", f"--nproc-per-node={nproc}", "-m", "src", *sys.argv[1:], "--distributed", strategy])
 
 
 def setup_parser() -> argparse.ArgumentParser:
@@ -135,21 +142,21 @@ def setup_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument("--tune-epochs", type=int, help="Maximum training epochs per tuning trial")
     predict_parser.add_argument("--tune-patience", type=int, help="Early-stopping patience per tuning trial")
     predict_parser.add_argument("--tune-pruner", action="store_const", const=True, default=None, help="Enable Optuna MedianPruner to abort underperforming trials early")
-    predict_parser.add_argument("--tune-sqlite", action="store_const", const=True, default=None, help="Persist Optuna trials to a temporary SQLite DB for crash resumption (deleted after tuning finishes)")
+    predict_parser.add_argument("--tune-sqlite", action="store_const", const=True, default=None, help="Persist Optuna trials to a temporary SQLite DB for crash resumption (deleted after the final training finishes)")
     predict_parser.add_argument("--weights", type=str, default=None, help="Path to a trained checkpoint (e.g., results/<run>/checkpoints/best_model.pt) for --story or standalone --test-data")
     predict_parser.add_argument("--story", type=str, help="Single User Story text string to run inference on")
 
     # ---------------------------------------------------------
     # MODEL CONFIGURATION (Maps directly to ModelConfig)
     # ---------------------------------------------------------
-    predict_parser.add_argument("--model", type=str, default="microsoft/codebert-base", help="Pre-trained Transformer backbone")
+    predict_parser.add_argument("--model", type=str, help="Pre-trained Transformer backbone (default: microsoft/codebert-base, or the checkpoint's model with --resume-path)")
     predict_parser.add_argument("--num-classes", type=int, help="Number of ordinal classes (story points)")
     predict_parser.add_argument("--max-length", type=int, help="Max tokens per story")
 
     # Execution Context
     predict_parser.add_argument("--seed", type=int, help="Random seed for reproducibility")
     predict_parser.add_argument("--run-dir", type=str, help="Directory for checkpoints and artifacts")
-    predict_parser.add_argument("--resume-path", type=str, help="Path to a checkpoint_latest.pt to resume training from")
+    predict_parser.add_argument("--resume-path", type=str, help="Path to a checkpoint_latest_<timestamp>.pt to resume training from (reuses its saved configuration; explicit flags override it)")
 
     # ---------------------------------------------------------
     # TRAINING CONFIGURATION (Maps directly to TrainingConfig)
@@ -323,13 +330,16 @@ def main():
             if args.resume_path and args.tune:
                 print("[!] Error: --resume-path cannot be combined with --tune.")
                 sys.exit(1)
+            if args.resume_path and not os.path.exists(args.resume_path):
+                print(f"[!] Error: Checkpoint not found at {args.resume_path}")
+                sys.exit(1)
 
             if args.fine_tune == "qlora" and args.distributed == "fsdp":
                 print("[!] Error: --fine-tune qlora cannot be combined with --distributed fsdp; use --distributed ddp.")
                 sys.exit(1)
 
             if args.gpus > 1 and not _in_torchrun_worker():
-                launch_torchrun(args.gpus)
+                launch_torchrun(args.gpus, args.distributed)
                 return
 
             dist_kwargs = {k: v for k, v in {
@@ -351,19 +361,20 @@ def main():
                     print(f"[*] Loading test data from: {args.test_data}")
                 test_stories, test_points = load_dataset_file(args.test_data)
 
-                # Create configs, using argparse values only if explicitly provided
-                model_kwargs = {k: v for k, v in {
+                # Create configs, using argparse values only if explicitly provided. A resumed run starts from its checkpoint's configs.
+                saved_model_cfg, saved_train_cfg = load_resume_config(args.resume_path) if args.resume_path else ({}, {})
+                model_kwargs = {**saved_model_cfg, **{k: v for k, v in {
                     "model_name": args.model, 
                     "max_length": args.max_length,
                     "num_classes": args.num_classes,
                     "seed": args.seed,
                     "run_dir": args.run_dir, 
                     "resume_path": args.resume_path,
-                }.items() if v is not None}
+                }.items() if v is not None}}
                 model_cfg = ModelConfig(**model_kwargs)
                 tokenizer = build_tokenizer(model_cfg.model_name)
 
-                train_kwargs = {k: v for k, v in {
+                train_kwargs = {**saved_train_cfg, **{k: v for k, v in {
                     "pooling": args.pooling,
                     "head_type": args.head_type,
                     "regression_loss": args.regression_loss,
@@ -389,7 +400,7 @@ def main():
                     "lora_target_modules": args.lora_target_modules,
                     "gradient_checkpointing": args.gradient_checkpointing,
                     "bf16": args.bf16,
-                }.items() if v is not None}
+                }.items() if v is not None}}
                 train_cfg = TrainingConfig(**train_kwargs)
 
                 tune_kwargs = {k: v for k, v in {
@@ -411,12 +422,12 @@ def main():
                         print("[!] --target-transform / --regression-loss / --huber-delta only apply to "
                               "--head-type regression and are ignored.")
 
-                    print(f"[*] Initializing Prediction Pipeline Backbone: {args.model} | Head: {train_cfg.head_type} | Distributed: {dist_ctx.strategy} (world_size={dist_ctx.world_size})")
+                    print(f"[*] Initializing Prediction Pipeline Backbone: {model_cfg.model_name} | Head: {train_cfg.head_type} | Distributed: {dist_ctx.strategy} (world_size={dist_ctx.world_size})")
 
                     print("================================================================================")
                     print("STARTING STORY POINT PREDICTION PIPELINE TRAINING")
                     tune_info = f"{args.tune} (sampler={tune_cfg.sampler}, pruner={tune_cfg.use_pruner}, sqlite={tune_cfg.use_sqlite})" if args.tune else "False"
-                    print(f"Backbone: {args.model} | Head: {train_cfg.head_type} | Distributed: {dist_ctx.strategy} | Hyperparameter Tuning: {tune_info}")
+                    print(f"Backbone: {model_cfg.model_name} | Head: {train_cfg.head_type} | Distributed: {dist_ctx.strategy} | Hyperparameter Tuning: {tune_info}")
                     print("================================================================================")
 
                 model, metrics = tune_and_fit(

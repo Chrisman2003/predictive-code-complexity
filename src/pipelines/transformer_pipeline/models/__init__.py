@@ -4,6 +4,7 @@ from src.pipelines.transformer_pipeline.models.architecture import (
 )
 from src.pipelines.transformer_pipeline.models.checkpoint import (
     CHECKPOINT_VERSION,
+    load_resume_config,
     load_weights,
     save_weights,
 )
@@ -15,6 +16,7 @@ __all__ = [
     "TransformerArchitecture",
     "CHECKPOINT_VERSION",
     "save_weights",
+    "load_resume_config",
     "load_weights",
     "CoralHead",
     "RegressionHead",

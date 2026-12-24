@@ -55,6 +55,23 @@ def save_weights(
     print(f"[+] Model weights saved successfully to {save_path}")
 
 
+def load_resume_config(path):
+    """Reads the configurations stored in a rolling resume checkpoint.
+
+    Lets a resumed run reuse the exact hyperparameters it was started with, including tuned ones.
+
+    Args:
+        path: Filesystem path to a checkpoint_latest file.
+
+    Returns:
+        Tuple of (model_cfg, train_cfg) dictionaries. Both are empty for checkpoints written before
+        configurations were stored. Run-specific paths are left out.
+    """
+    checkpoint = torch.load(path, map_location="cpu", mmap=True) # mmap: only the configs are read, not the weights
+    model_cfg = {k: v for k, v in checkpoint.get("model_cfg", {}).items() if k not in ("run_dir", "resume_path")}
+    return model_cfg, dict(checkpoint.get("train_cfg", {}))
+
+
 def load_weights(
     load_path: str,
     device: Optional[str] = None,
